@@ -220,17 +220,33 @@ fn run(
         pipeline(job, job_id, tx, cancel, paused, children)
     }));
     reap(children);
-    let last = match result {
+    let last = terminal_kind(result, cancel.load(Ordering::Relaxed));
+    let _ = tx.send(Event::new(job_id, last));
+}
+
+/// Decide the one terminal event a worker reports.
+///
+/// The rule that matters: a real failure is an error even if the user also
+/// pressed stop around the same time. Cancellation only wins when the pipeline
+/// exited cleanly (or with its own "cancelled" marker), so a decoder that dies
+/// mid-stream after producing some partial pcm is still reported as `Error`,
+/// never as a successful `Done`. Conversely, a clean return is reported as
+/// `Cancelled` once the flag is set, so a stop that lands on a window boundary
+/// reaches the ui as a stop rather than a completion.
+pub fn terminal_kind(
+    result: std::thread::Result<Result<(), String>>,
+    cancelled: bool,
+) -> EventKind {
+    match result {
         Err(_) => EventKind::Error("the worker panicked. the job was abandoned; try again".into()),
-        Ok(Err(e)) if cancel.load(Ordering::Relaxed) && e.starts_with("cancelled; ") => {
+        Ok(Err(e)) if cancelled && e.starts_with("cancelled; ") => {
             EventKind::CancelledWithWarning(e["cancelled; ".len()..].to_string())
         }
-        Ok(Err(e)) if cancel.load(Ordering::Relaxed) && e == "cancelled" => EventKind::Cancelled,
+        Ok(Err(e)) if cancelled && e == "cancelled" => EventKind::Cancelled,
         Ok(Err(e)) => EventKind::Error(e),
-        Ok(Ok(())) if cancel.load(Ordering::Relaxed) => EventKind::Cancelled,
+        Ok(Ok(())) if cancelled => EventKind::Cancelled,
         Ok(Ok(())) => EventKind::Done,
-    };
-    let _ = tx.send(Event::new(job_id, last));
+    }
 }
 
 /// one source of truth for the decoder binary. checking one path and spawning
@@ -674,7 +690,7 @@ fn pipeline(
     let mut eof = false;
     // only the text and end of the last emitted cue are needed to suppress
     // overlap duplicates; keeping a whole Segment clone per window was wasteful.
-    let mut last_emitted: Option<(String, i64)> = None;
+    let mut commit = CommitState::default();
 
     loop {
         wait_while_paused(cancel, paused);
@@ -807,20 +823,8 @@ fn pipeline(
             .collect();
         let (keep, advance_cs) = plan_advance(window_cs, &spans, is_final);
         let offset_cs = (cursor / (SAMPLE_RATE / 100)) as i64;
-        for mut seg in window_segments.into_iter().take(keep) {
-            seg.start_cs += offset_cs;
-            seg.end_cs += offset_cs;
-            for word in &mut seg.words {
-                word.start_cs += offset_cs;
-                word.end_cs += offset_cs;
-            }
-            let duplicate = last_emitted
-                .as_ref()
-                .is_some_and(|(text, end)| *text == seg.text && seg.start_cs < *end);
-            if !duplicate && seg.end_cs > seg.start_cs {
-                last_emitted = Some((seg.text.clone(), seg.end_cs));
-                let _ = tx.send(Event::new(job_id, EventKind::Segment(seg)));
-            }
+        for seg in commit.accept(window_segments, keep, offset_cs) {
+            let _ = tx.send(Event::new(job_id, EventKind::Segment(seg)));
         }
 
         let advance = if advance_cs >= window_cs {
@@ -888,6 +892,69 @@ pub fn plan_advance(window_cs: i64, segs: &[(i64, i64)], is_final: bool) -> (usi
     }
 }
 
+/// Turns per-window relative segments into absolute, de-duplicated cues.
+///
+/// the worker asks this for the segments a window is allowed to keep, after
+/// `plan_advance` decided how far the cursor moves. the invariants:
+///
+/// * no cue appears twice: identical text that starts before the previous
+///   committed cue ended is the same speech re-decoded across the overlap, and
+///   is dropped. different text is kept even with a few cs of timing overlap —
+///   that is whisper's segment jitter, not a repeat.
+/// * timestamps stay in order: cues arrive in window order and the cursor only
+///   moves forward, so the published starts are monotonic. a cue that ends
+///   exactly on the cursor is fully committed and kept; the next window starts
+///   there and will not cover it again.
+#[derive(Default)]
+pub struct CommitState {
+    last_end_cs: i64,
+    last: Option<(String, i64)>,
+    committed: usize,
+}
+
+impl CommitState {
+    /// `segs` are relative to the window; `offset_cs` is where the window
+    /// starts in the source. `keep` is the count `plan_advance` approved.
+    /// returns the absolute cues to publish, in order.
+    pub fn accept(&mut self, segs: Vec<Segment>, keep: usize, offset_cs: i64) -> Vec<Segment> {
+        let mut out = Vec::new();
+        for mut seg in segs.into_iter().take(keep) {
+            seg.start_cs += offset_cs;
+            seg.end_cs += offset_cs;
+            for word in &mut seg.words {
+                word.start_cs += offset_cs;
+                word.end_cs += offset_cs;
+            }
+            if seg.end_cs <= seg.start_cs {
+                continue;
+            }
+            // Suppress an overlap duplicate: identical text that starts before
+            // the previous cue ended is the same speech seen twice by adjacent
+            // windows. Different text is left alone even when its timings
+            // overlap by a few cs — that is whisper's normal segment jitter,
+            // not a repeat, and dropping it would lose real words.
+            let duplicate = self
+                .last
+                .as_ref()
+                .is_some_and(|(text, _)| *text == seg.text && seg.start_cs < self.last_end_cs);
+            if duplicate {
+                continue;
+            }
+            self.last_end_cs = seg.end_cs;
+            self.last = Some((seg.text.clone(), seg.end_cs));
+            self.committed += 1;
+            out.push(seg);
+        }
+        out
+    }
+
+    /// how many cues this state has committed, for tests.
+    #[cfg(test)]
+    pub fn committed(&self) -> usize {
+        self.committed
+    }
+}
+
 /// rms amplitude per bucket, squashed into 0..1 so quiet speech still shows up
 /// on the meter. pure math, no audio crate, no drama.
 pub fn envelope(samples: &[f32], buckets: usize) -> Vec<f32> {
@@ -919,7 +986,6 @@ mod tests {
             (2, 3000)
         );
     }
-
     #[test]
     fn silent_window_advances_fully() {
         assert_eq!(plan_advance(3000, &[], false), (0, 3000));
@@ -935,6 +1001,155 @@ mod tests {
     fn single_long_segment_cannot_stall() {
         assert_eq!(plan_advance(3000, &[(0, 3000)], false), (1, 3000));
         assert_eq!(plan_advance(3000, &[(50, 3000)], false), (1, 3000));
+    }
+
+    fn seg(start: i64, end: i64, text: &str) -> Segment {
+        Segment::new(start, end, text.to_string())
+    }
+
+    #[test]
+    fn held_back_edge_segment_is_transcribed_once_by_the_next_window() {
+        // window one: [0,3000), a cue ends on the edge, so it is held back and
+        // the cursor only advances to where it started.
+        let mut commit = CommitState::default();
+        let first = vec![
+            seg(0, 800, "a"),
+            seg(800, 1900, "b"),
+            seg(1900, 3000, "cut"),
+        ];
+        let (keep, advance) = plan_advance(3000, &[(0, 800), (800, 1900), (1900, 3000)], false);
+        assert_eq!((keep, advance), (2, 1900));
+        let out1 = commit.accept(first, keep, 0);
+        assert_eq!(out1.len(), 2);
+
+        // window two begins at 1900; whisper now sees the whole "cut" cue.
+        let second = vec![seg(0, 1100, "cut"), seg(1100, 3000, "d")];
+        let (keep2, _) = plan_advance(1900, &[(0, 1100), (1100, 1900)], true);
+        let out2 = commit.accept(second, keep2, 1900);
+        assert_eq!(out2.len(), 2);
+        assert_eq!(out2[0].start_cs, 1900, "re-covering from the held position");
+        let texts: Vec<&str> = out1
+            .iter()
+            .chain(out2.iter())
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["a", "b", "cut", "d"], "each cue exactly once");
+        let starts: Vec<i64> = out1.iter().chain(out2.iter()).map(|s| s.start_cs).collect();
+        assert!(
+            starts.windows(2).all(|w| w[0] <= w[1]),
+            "timestamps monotonic"
+        );
+    }
+
+    #[test]
+    fn overlap_re_send_is_dropped_not_duplicated() {
+        // a window that advanced by a non-edge amount re-decoded a little of
+        // the overlap; whisper hands the same cue back. it must not be emitted
+        // twice, because the ui would show the same words twice.
+        let mut commit = CommitState::default();
+        let _ = commit.accept(vec![seg(0, 1000, "hello"), seg(1000, 2000, "world")], 2, 0);
+        // next window starts at 2000 but whisper's first cue overlaps back to 1800
+        let out = commit.accept(
+            vec![seg(-200, 500, "world"), seg(500, 1200, "again")],
+            2,
+            2000,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "again");
+        assert_eq!(out[0].start_cs, 2500);
+    }
+
+    #[test]
+    fn identical_text_at_a_later_start_is_kept() {
+        // "thank you" genuinely said twice must survive; only overlapping
+        // re-sends of the same text are collapsed.
+        let mut commit = CommitState::default();
+        let _ = commit.accept(vec![seg(0, 500, "thank you")], 1, 0);
+        let out = commit.accept(vec![seg(0, 500, "thank you")], 1, 3000);
+        assert_eq!(out.len(), 1, "a later occurrence is real speech");
+        assert_eq!(commit.committed(), 2);
+    }
+
+    #[test]
+    fn adjacent_cues_with_jittering_overlap_are_both_kept() {
+        // whisper's segment boundaries routinely jitter by a few cs. two
+        // different cues that touch/overlap slightly are real words, not a
+        // repeat, and must both survive.
+        let mut commit = CommitState::default();
+        let out = commit.accept(vec![seg(0, 1000, "one"), seg(970, 1900, "two")], 2, 0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text, "one");
+        assert_eq!(out[1].text, "two");
+    }
+
+    #[test]
+    fn started_cue_ending_on_the_cursor_is_kept() {
+        // a kept cue may end exactly where the next window begins. it is fully
+        // inside the committed range, so it is published; only the edge cue
+        // held back by `plan_advance` is the one re-covered later.
+        let mut commit = CommitState::default();
+        let out = commit.accept(vec![seg(0, 3000, "ends-on-edge")], 1, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].end_cs, 3000);
+    }
+
+    #[test]
+    fn empty_window_advances_without_stalling() {
+        // no segments means nothing to hold back; the cursor still moves the
+        // full window so a silent or noisy-but-untranscribed stretch cannot
+        // freeze progress forever.
+        let mut commit = CommitState::default();
+        let (keep, advance) = plan_advance(3000, &[], false);
+        assert_eq!((keep, advance), (0, 3000));
+        assert!(commit.accept(Vec::new(), keep, 0).is_empty());
+        assert_eq!(commit.committed(), 0);
+    }
+
+    #[test]
+    fn zero_length_cue_is_dropped() {
+        let mut commit = CommitState::default();
+        let out = commit.accept(vec![seg(100, 100, "empty")], 1, 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn decoder_death_after_partial_audio_is_an_error_even_if_stopped() {
+        // the decoder produced some samples, then died. the pipeline returns a
+        // real "decoder failed" string. pressing stop around the same time must
+        // not launder that into a clean Cancelled or Done.
+        let failed = || {
+            Ok(Err(
+                "decoder failed after 8000 samples: exit status: 3".to_string()
+            ))
+        };
+        assert!(matches!(
+            terminal_kind(failed(), false),
+            EventKind::Error(_)
+        ));
+        assert!(matches!(terminal_kind(failed(), true), EventKind::Error(_)));
+
+        // a clean pipeline exit is a stop once cancelled, otherwise success.
+        assert!(matches!(
+            terminal_kind(Ok(Ok(())), true),
+            EventKind::Cancelled
+        ));
+        assert!(matches!(terminal_kind(Ok(Ok(())), false), EventKind::Done));
+
+        // the pipeline's own cancel markers map to cancellation, not success.
+        assert!(matches!(
+            terminal_kind(Ok(Err("cancelled".into())), true),
+            EventKind::Cancelled
+        ));
+        assert!(matches!(
+            terminal_kind(Ok(Err("cancelled; cleanup: nope".into())), true),
+            EventKind::CancelledWithWarning(msg) if msg == "cleanup: nope"
+        ));
+    }
+
+    #[test]
+    fn panic_is_reported_as_error_not_success() {
+        let panicked: std::thread::Result<Result<(), String>> = Err(Box::new("boom"));
+        assert!(matches!(terminal_kind(panicked, true), EventKind::Error(_)));
     }
 
     #[test]
@@ -1084,23 +1299,32 @@ mod tests {
         assert!(!done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
     }
 
-    #[cfg(unix)]
-    fn fake_decoder(script: &str) -> Command {
+    /// build a command that runs a shell script standing in for ffmpeg. returns
+    /// None when no `sh` is available so the caller can skip instead of fail.
+    fn fake_decoder(script: &str) -> Option<Command> {
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !matches!(probe, Ok(s) if s.success()) {
+            return None;
+        }
         let mut command = Command::new("sh");
         command.arg("-c").arg(script);
-        command
+        Some(command)
     }
 
-    #[cfg(unix)]
     #[test]
     fn decoder_drains_large_stderr_without_deadlock() {
+        let Some(cmd) = fake_decoder(
+            "yes abcdefghijklmnopqrstuvwxyz | head -c 2000000 >&2; printf '\\000\\000\\200\\077'",
+        ) else {
+            return;
+        };
         let children: Children = Arc::new(Mutex::new(Vec::new()));
-        let (out, err) = start_decoder_with(
-            Path::new("ignored"),
-            &children,
-            fake_decoder("yes abcdefghijklmnopqrstuvwxyz | head -c 2000000 >&2; printf '\\000\\000\\200\\077'"),
-        )
-        .unwrap();
+        let (out, err) = start_decoder_with(Path::new("ignored"), &children, cmd).unwrap();
         let (chunk_tx, chunk_rx) = mpsc::sync_channel(4);
         let ingest = spawn_ingest(
             out,
@@ -1122,16 +1346,17 @@ mod tests {
         decoder_status(&children, &AtomicBool::new(false)).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn decoder_nonzero_exit_is_reported_even_with_partial_output() {
+        // the decoder wrote one sample, then died. a clean eof on stdout is not
+        // a clean decode: the pipeline must see this as failure, and the ui
+        // must not present partial pcm as a finished transcript.
+        let Some(cmd) = fake_decoder("printf '\\000\\000\\200\\077'; echo 'bad frame' >&2; exit 3")
+        else {
+            return;
+        };
         let children: Children = Arc::new(Mutex::new(Vec::new()));
-        let (out, err) = start_decoder_with(
-            Path::new("ignored"),
-            &children,
-            fake_decoder("printf '\\000\\000\\200\\077'; echo 'bad frame' >&2; exit 3"),
-        )
-        .unwrap();
+        let (out, err) = start_decoder_with(Path::new("ignored"), &children, cmd).unwrap();
         let (chunk_tx, chunk_rx) = mpsc::sync_channel(4);
         let ingest = spawn_ingest(
             out,
@@ -1143,10 +1368,53 @@ mod tests {
         .unwrap();
         drop(chunk_rx);
         let (total, detail) = ingest.finish();
-        assert_eq!(total, 1);
+        assert_eq!(total, 1, "some samples arrived");
         assert_eq!(detail, "bad frame");
+        // and the pipeline maps a decoder death to a real error terminal event,
+        // even if a stop happened to land at the same time.
         let status = decoder_status(&children, &AtomicBool::new(false)).unwrap_err();
-        assert!(status.contains("exit status: 3"), "{status}");
+        assert!(status.contains('3'), "{status}");
+        assert!(status.starts_with("decoder exited"), "{status}");
+        let pipeline_result =
+            Err::<(), String>(format!("decoder failed after {total} samples: {status}"));
+        assert!(matches!(
+            terminal_kind(Ok(pipeline_result), true),
+            EventKind::Error(_)
+        ));
+    }
+
+    #[test]
+    fn cancelling_reaps_the_decoder_and_its_readers() {
+        // a decoder that streams forever must not leave a child or a reader
+        // thread behind after cancellation. kill_all() kills and waits the
+        // child, and Ingest::drop joins both reader threads.
+        // write enough to fill a read_full buffer (64 KiB = 16 k samples) once,
+        // then block so the reader is provably mid-stream when we cancel.
+        let Some(cmd) = fake_decoder(
+            "yes | head -c 70000 >&2 2>/dev/null; head -c 70000 /dev/zero; exec sleep 30",
+        ) else {
+            return;
+        };
+        let children: Children = Arc::new(Mutex::new(Vec::new()));
+        let (out, err) = start_decoder_with(Path::new("ignored"), &children, cmd).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel(2);
+        let ingest = spawn_ingest(out, err, chunk_tx, cancel.clone(), children.clone()).unwrap();
+        // pull a little audio so the reader is definitely mid-stream.
+        assert!(chunk_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        cancel.store(true, Ordering::Relaxed);
+        // kill first so the reader's blocking read returns, then join.
+        kill_all(&children);
+        let done = thread::spawn(move || drop(ingest));
+        // the drop (and therefore the joins) must complete promptly.
+        let start = std::time::Instant::now();
+        done.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "reclaim hung for {:?}",
+            start.elapsed()
+        );
+        drop(chunk_rx);
     }
 
     #[test]

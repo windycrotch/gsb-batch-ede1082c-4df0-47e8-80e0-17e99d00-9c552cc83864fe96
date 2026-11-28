@@ -398,6 +398,10 @@ impl App {
     }
 
     pub fn on_progress(&mut self, done_s: f64) {
+        // the acceptance rule is literal: while paused the bar does not creep.
+        // a late tick from a window that finished right as the pause landed is
+        // simply held; the next tick after resume is already further along, so
+        // nothing is skipped, and `max` keeps every step forward.
         if self.status == Status::Paused {
             return;
         }
@@ -417,7 +421,17 @@ impl App {
     }
 
     pub fn on_segment(&mut self, seg: Segment) {
-        if self.status == Status::Paused {
+        // committed segments are never thrown away, even if a pause landed
+        // while the window was being transcribed. the worker already advanced
+        // past this audio, so discarding it here would lose it for good. the
+        // pause barrier is enforced in the worker, not by censoring results.
+        // the worker dedupes overlap text; refuse an exact start-collision
+        // anyway so a stray re-send can never produce two identical cues.
+        if self
+            .segments
+            .last()
+            .is_some_and(|last| last.start_cs == seg.start_cs && last.text == seg.text)
+        {
             return;
         }
         let matches_query =
@@ -968,11 +982,112 @@ mod tests {
         app.status = Status::Transcribing;
         app.done_seconds = 42.0;
         app.pause();
-        // a stage/progress event that was already in the channel when we paused
+        // stage/progress events that were already in the channel when we
+        // paused must not clear the pause marker, and the bar must stay put
+        // while paused (the acceptance rule: progress does not creep).
         app.on_stage(crate::worker::Stage::Transcribing);
         app.on_progress(43.0);
         assert_eq!(app.status, Status::Paused);
         assert_eq!(app.done_seconds, 42.0);
+    }
+
+    #[test]
+    fn committed_segment_survives_a_pause_landing_mid_window() {
+        let mut app = App::new(&Args::default());
+        app.start(5);
+        app.status = Status::Transcribing;
+        // the worker finishes one window after the keypress raised the pause;
+        // that segment is already past the audio cursor and will never be re
+        // sent, so the ui has to keep it or the audio is lost for good.
+        app.pause();
+        assert_eq!(app.status, Status::Paused);
+        app.on_segment(Segment::new(0, 120, "kept".into()));
+        assert_eq!(app.segments.len(), 1);
+        // resuming continues from 120 cs without repeating it.
+        app.resume();
+        app.on_segment(Segment::new(120, 240, "next".into()));
+        assert_eq!(app.segments.len(), 2);
+        assert_eq!(app.segments[1].start_cs, 120);
+    }
+
+    #[test]
+    fn duplicate_segment_at_same_start_is_ignored() {
+        let mut app = App::new(&Args::default());
+        app.start(6);
+        app.on_segment(Segment::new(0, 120, "hello".into()));
+        app.on_segment(Segment::new(0, 120, "hello".into()));
+        assert_eq!(
+            app.segments.len(),
+            1,
+            "an identical cue must not appear twice"
+        );
+    }
+
+    /// end-to-end walk of the acceptance sequence through the public event
+    /// API only: progress, pause (frozen), a committed segment that lands while
+    /// paused, resume, more segments (monotonic, no repeats), then stop. the
+    /// final transcript must be exactly the committed cues, in order, and the
+    /// state must be a stable exportable terminal.
+    #[test]
+    fn pause_resume_stop_sequence_keeps_committed_audio_without_repeats() {
+        let mut app = App::new(&Args::default());
+        app.source_duration = Some(120.0);
+        app.start(20);
+        let ev = |kind| WorkerEvent { job_id: 20, kind };
+
+        // window 1 commits two cues and reports progress.
+        assert!(app.accept_event(ev(WorkerEventKind::Segment(Segment::new(
+            0,
+            400,
+            "first".into()
+        )))));
+        assert!(app.accept_event(ev(WorkerEventKind::Segment(Segment::new(
+            400,
+            2800,
+            "second".into()
+        )))));
+        assert!(app.accept_event(ev(WorkerEventKind::Progress { done_s: 28.0 })));
+        let frozen = app.done_seconds;
+
+        // pause: progress must not move even if a late tick and a committed
+        // segment from the in-flight window both arrive.
+        app.pause();
+        assert!(app.accept_event(ev(WorkerEventKind::Progress { done_s: 30.0 })));
+        assert!(app.accept_event(ev(WorkerEventKind::Segment(Segment::new(
+            2800,
+            3000,
+            "tight".into()
+        )))));
+        assert_eq!(app.done_seconds, frozen, "progress frozen while paused");
+        assert_eq!(app.segments.len(), 3, "committed cue survived the pause");
+
+        // resume: new audio continues from where the cursor stopped, no repeat.
+        app.resume();
+        assert!(app.accept_event(ev(WorkerEventKind::Segment(Segment::new(
+            3000,
+            5200,
+            "third".into()
+        )))));
+        assert!(app.accept_event(ev(WorkerEventKind::Progress { done_s: 52.0 })));
+        assert!(app.done_seconds > frozen, "progress advances after resume");
+
+        // stop: terminal, exportable, committed cues kept.
+        app.on_cancelled();
+        assert_eq!(app.status, Status::Cancelled);
+        assert!(app.finished_at.is_some());
+        let starts: Vec<i64> = app.segments.iter().map(|s| s.start_cs).collect();
+        assert_eq!(starts, vec![0, 400, 2800, 3000], "monotonic, no repeats");
+        let mut sorted = starts.clone();
+        sorted.dedup();
+        assert_eq!(sorted.len(), starts.len(), "no duplicate starts");
+
+        // a stale event from a superseded job cannot touch this transcript.
+        let before = app.segments.len();
+        assert!(!app.accept_event(WorkerEvent {
+            job_id: 19,
+            kind: WorkerEventKind::Segment(Segment::new(3000, 5200, "third".into())),
+        }));
+        assert_eq!(app.segments.len(), before);
     }
 
     #[test]
