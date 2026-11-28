@@ -1,6 +1,7 @@
 package convert
 
 import (
+	"errors"
 	"io"
 	"math"
 
@@ -54,6 +55,11 @@ func sinc01(x float64) float64 {
 	return fastSin01(x) / (x * 2 * math.Pi)
 }
 
+const (
+	resamplingBufferSize = 4096
+	maxSrcBlocks         = 4
+)
+
 // Resampling class.
 type Resampling struct {
 	source       io.ReadSeeker
@@ -61,22 +67,26 @@ type Resampling struct {
 	from         int
 	to           int
 	pos          int64
-	srcBlock     int64
+	srcPos       int64 // physical position of source; -1 if unknown
 	srcBufL      map[int64][]float64
 	srcBufR      map[int64][]float64
 	lruSrcBlocks []int64
+
+	frameBuf   [4]byte
+	frameOff   int
+	frameValid bool
 }
 
 // NewResampling func.
 func NewResampling(source io.ReadSeeker, size int64, from, to int) *Resampling {
 	r := &Resampling{
-		source:   source,
-		size:     size,
-		from:     from,
-		to:       to,
-		srcBlock: -1,
-		srcBufL:  map[int64][]float64{},
-		srcBufR:  map[int64][]float64{},
+		source:  source,
+		size:    size,
+		from:    from,
+		to:      to,
+		srcPos:  -1,
+		srcBufL: map[int64][]float64{},
+		srcBufR: map[int64][]float64{},
 	}
 	return r
 }
@@ -87,69 +97,78 @@ func (r *Resampling) Length() int64 {
 	return s / 4 * 4
 }
 
-func (r *Resampling) src(i int64) (float64, float64, error) {
-	const resamplingBufferSize = 4096
+func (r *Resampling) touch(block int64) {
+	for i, p := range r.lruSrcBlocks {
+		if p == block {
+			r.lruSrcBlocks = append(r.lruSrcBlocks[:i], r.lruSrcBlocks[i+1:]...)
+			break
+		}
+	}
+	r.lruSrcBlocks = append(r.lruSrcBlocks, block)
+	for len(r.lruSrcBlocks) > maxSrcBlocks {
+		p := r.lruSrcBlocks[0]
+		r.lruSrcBlocks = r.lruSrcBlocks[1:]
+		delete(r.srcBufL, p)
+		delete(r.srcBufR, p)
+	}
+}
 
-	if i < 0 {
-		return 0, 0, nil
+// loadBlock reads the block-th chunk of source data from an absolute offset.
+// Always computing the physical offset before reading guarantees that a block
+// loaded after an arbitrary Seek contains the data at that position, never a
+// stale block's data.
+func (r *Resampling) loadBlock(block int64) error {
+	start := block * resamplingBufferSize * 4
+	if r.srcPos != start {
+		if _, err := r.source.Seek(start, io.SeekStart); err != nil {
+			return err
+		}
+		r.srcPos = start
 	}
-	if r.size/4 <= int64(i) {
-		return 0, 0, nil
-	}
-	nextPos := int64(i) / resamplingBufferSize
-	if _, ok := r.srcBufL[nextPos]; !ok {
-		if r.srcBlock+1 != nextPos {
-			if _, err := r.source.Seek(nextPos*resamplingBufferSize*4, io.SeekStart); err != nil {
-				return 0, 0, err
-			}
-		}
-		buf := make([]uint8, resamplingBufferSize*4)
-		c := 0
-		for c < len(buf) {
-			n, err := r.source.Read(buf[c:])
-			c += n
-			if err != nil {
-				if err == io.EOF {
-					break
-				}
-				return 0, 0, err
-			}
-		}
-		buf = buf[:c]
-		sl := make([]float64, resamplingBufferSize)
-		sr := make([]float64, resamplingBufferSize)
-		for i := 0; i < len(buf)/4; i++ {
-			sl[i] = float64(int16(buf[4*i])|(int16(buf[4*i+1])<<8)) / (1<<15 - 1)
-			sr[i] = float64(int16(buf[4*i+2])|(int16(buf[4*i+3])<<8)) / (1<<15 - 1)
-		}
-		r.srcBlock = nextPos
-		r.srcBufL[r.srcBlock] = sl
-		r.srcBufR[r.srcBlock] = sr
-		// To keep srcBufL/R not too big, let's remove the least used buffers.
-		if len(r.lruSrcBlocks) >= 4 {
-			p := r.lruSrcBlocks[0]
-			delete(r.srcBufL, p)
-			delete(r.srcBufR, p)
-			r.lruSrcBlocks = r.lruSrcBlocks[1:]
-		}
-		r.lruSrcBlocks = append(r.lruSrcBlocks, r.srcBlock)
-	} else {
-		r.srcBlock = nextPos
-		idx := -1
-		for i, p := range r.lruSrcBlocks {
-			if p == r.srcBlock {
-				idx = i
+	buf := make([]uint8, resamplingBufferSize*4)
+	c := 0
+	for c < len(buf) {
+		n, err := r.source.Read(buf[c:])
+		c += n
+		if err != nil {
+			if err == io.EOF {
 				break
 			}
+			r.srcPos = -1
+			return err
 		}
-		if idx == -1 {
-			panic("not reach")
+		if n == 0 {
+			break
 		}
-		r.lruSrcBlocks = append(r.lruSrcBlocks[:idx], r.lruSrcBlocks[idx+1:]...)
-		r.lruSrcBlocks = append(r.lruSrcBlocks, r.srcBlock)
+	}
+	r.srcPos = start + int64(c)
+	buf = buf[:c]
+	sl := make([]float64, resamplingBufferSize)
+	sr := make([]float64, resamplingBufferSize)
+	for i := 0; i < len(buf)/4; i++ {
+		sl[i] = float64(int16(buf[4*i])|(int16(buf[4*i+1])<<8)) / (1<<15 - 1)
+		sr[i] = float64(int16(buf[4*i+2])|(int16(buf[4*i+3])<<8)) / (1<<15 - 1)
+	}
+	r.srcBufL[block] = sl
+	r.srcBufR[block] = sr
+	r.touch(block)
+	return nil
+}
+
+func (r *Resampling) src(i int64) (float64, float64, error) {
+	if i < 0 || r.size/4 <= int64(i) {
+		return 0, 0, nil
+	}
+	block := i / resamplingBufferSize
+	if _, ok := r.srcBufL[block]; !ok {
+		if err := r.loadBlock(block); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		r.touch(block)
 	}
 	ii := i % resamplingBufferSize
-	return r.srcBufL[r.srcBlock][ii], r.srcBufR[r.srcBlock][ii], nil
+	return r.srcBufL[block][ii], r.srcBufR[block][ii], nil
 }
 
 func (r *Resampling) at(t int64) (float64, float64, error) {
@@ -194,46 +213,70 @@ func (r *Resampling) at(t int64) (float64, float64, error) {
 	return lv, rv, nil
 }
 
+// Read fills b with resampled data. Reads of arbitrary (including sub-frame)
+// sizes are supported so that a Seek followed by a small Read returns exactly
+// the bytes that a sequential read to the same position would have returned.
 func (r *Resampling) Read(b []uint8) (int, error) {
-	if r.pos == r.Length() {
-		return 0, io.EOF
+	if len(b) == 0 {
+		return 0, nil
 	}
-	n := len(b) / 4 * 4
-	if r.Length()-r.pos <= int64(n) {
-		n = int(r.Length() - r.pos)
-	}
-	for i := 0; i < n/4; i++ {
-		l, r, err := r.at(r.pos/4 + int64(i))
+	n := 0
+	for n < len(b) {
+		if r.frameValid {
+			c := copy(b[n:], r.frameBuf[r.frameOff:])
+			n += c
+			r.frameOff += c
+			r.pos += int64(c)
+			if r.frameOff >= len(r.frameBuf) {
+				r.frameValid = false
+				r.frameOff = 0
+			}
+			continue
+		}
+		if r.pos >= r.Length() {
+			if n > 0 {
+				return n, nil
+			}
+			return 0, io.EOF
+		}
+		l, rr, err := r.at(r.pos / 4)
 		if err != nil {
-			return 0, err
+			return n, err
 		}
 		l16 := int16(l * (1<<15 - 1))
-		r16 := int16(r * (1<<15 - 1))
-		b[4*i] = uint8(l16)
-		b[4*i+1] = uint8(l16 >> 8)
-		b[4*i+2] = uint8(r16)
-		b[4*i+3] = uint8(r16 >> 8)
+		r16 := int16(rr * (1<<15 - 1))
+		r.frameBuf[0] = uint8(l16)
+		r.frameBuf[1] = uint8(l16 >> 8)
+		r.frameBuf[2] = uint8(r16)
+		r.frameBuf[3] = uint8(r16 >> 8)
+		r.frameOff = int(r.pos % 4)
+		r.frameValid = true
 	}
-	r.pos += int64(n)
 	return n, nil
 }
 
 // Seek func.
 func (r *Resampling) Seek(offset int64, whence int) (int64, error) {
+	var target int64
 	switch whence {
 	case io.SeekStart:
-		r.pos = offset
+		target = offset
 	case io.SeekCurrent:
-		r.pos += offset
+		target = r.pos + offset
 	case io.SeekEnd:
-		r.pos += r.Length() + offset
+		target = r.Length() + offset
+	default:
+		return 0, errors.New("convert: invalid whence")
 	}
-	if r.pos < 0 {
-		r.pos = 0
+	if target < 0 {
+		target = 0
 	}
-	if r.Length() <= r.pos {
-		r.pos = r.Length()
+	if r.Length() <= target {
+		target = r.Length()
 	}
+	r.pos = target
+	r.frameValid = false
+	r.frameOff = 0
 	return r.pos, nil
 }
 

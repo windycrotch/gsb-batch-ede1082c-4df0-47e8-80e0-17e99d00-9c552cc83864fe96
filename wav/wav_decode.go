@@ -88,28 +88,33 @@ func (s *stream) Read(p []byte) (int, error) {
 }
 
 func (s *stream) Seek(offset int64, whence int) (int64, error) {
+	var target int64
 	switch whence {
 	case io.SeekStart:
-		offset = offset + s.headerSize
+		target = offset
 	case io.SeekCurrent:
+		target = (s.dataSize - s.remaining) + offset
 	case io.SeekEnd:
-		offset = s.headerSize + s.dataSize + offset
-		whence = io.SeekStart
+		target = s.dataSize + offset
+	default:
+		return 0, fmt.Errorf("wav: invalid whence %d", whence)
 	}
-	n, err := s.src.Seek(offset, whence)
-	if err != nil {
+	if target < 0 {
+		return 0, fmt.Errorf("wav: invalid offset %d", offset)
+	}
+	// Seeking past the end of the data chunk is allowed: subsequent Reads
+	// must report EOF instead of reading the trailing bytes of the file.
+	if target > s.dataSize {
+		target = s.dataSize
+	}
+	// Always seek from the start of the data chunk so that buffered reads in
+	// the underlying source cannot make the physical position drift from the
+	// logical one.
+	if _, err := s.src.Seek(s.headerSize+target, io.SeekStart); err != nil {
 		return 0, err
 	}
-	if n-s.headerSize < 0 {
-		return 0, fmt.Errorf("wav: invalid offset")
-	}
-	s.remaining = s.dataSize - (n - s.headerSize)
-	// There could be a tail in wav file.
-	if s.remaining < 0 {
-		s.remaining = 0
-		return s.dataSize, nil
-	}
-	return n - s.headerSize, nil
+	s.remaining = s.dataSize - target
+	return target, nil
 }
 
 // Length returns the size of decoded stream in bytes.
@@ -153,7 +158,10 @@ func decode(src *bufiox.Reader) (audio.Decoded, error) {
 	}
 
 	// Read chunks
-	cfg := Config{HeaderSize: int64(len(b))}
+	// Only the 12-byte RIFF/WAVE header has been consumed at this point, so
+	// HeaderSize must reflect that: the data chunk starts at HeaderSize after
+	// the 'data' size field is read below.
+	cfg := Config{HeaderSize: 12}
 chunks:
 	for {
 		if _, err := src.ReadFull(b[:8]); err != nil {
