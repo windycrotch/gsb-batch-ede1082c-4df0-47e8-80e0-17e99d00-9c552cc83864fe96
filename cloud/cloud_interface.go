@@ -17,6 +17,7 @@ type CloudClient interface {
 	CreateMultipartUpload(storagePath *string) (*string, error)
 	UploadPart(input *CloudUploadPartInput) (*CloudUploadPartReponse, error)
 	CompletePartUpload(input *CloudUploadPartInput) (*CloudUploadPartCompleted, error)
+	AbortMultipartUpload(input *CloudUploadPartInput) error
 	UploadFile(fileName *string, filePath string) error
 	DownloadFile(fileName *string, downloadPath string) error
 }

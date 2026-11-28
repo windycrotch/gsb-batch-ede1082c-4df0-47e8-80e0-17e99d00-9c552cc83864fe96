@@ -27,6 +27,12 @@ type Recorder struct {
 	recordCmd *exec.Cmd
 	stdout    *io.ReadCloser
 
+	// closeOnce makes Close safe to call from both the context-cancellation
+	// goroutine and an explicit pipeline teardown: exactly one call performs
+	// the shutdown, every other call waits for the same result.
+	closeOnce sync.Once
+	closeErr  error
+
 	CloseHook func() error
 
 	done chan error
@@ -140,27 +146,28 @@ func (r *Recorder) StartRecording() error {
 	return nil
 }
 
-// Close sends an interrupt signal to the recording process and waits for it to finish.
+// Close sends an interrupt signal to the recording process and waits for it
+// to finish. It is idempotent: concurrent or repeated calls share a single
+// shutdown and return the same result.
 func (r *Recorder) Close() error {
-	if r.recordCmd == nil {
-		log.Println("Recording process is not running")
-		return nil
-	}
+	r.closeOnce.Do(func() {
+		r.closeErr = r.shutdown()
+	})
 
-	if r.ctx.Err() != nil {
-		log.Println("Context is already cancelled, no need to stop Recorder")
-		return nil
-	}
+	return r.closeErr
+}
 
+// shutdown performs the actual one-time teardown of the recording process.
+func (r *Recorder) shutdown() error {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
-
-	log.Println("Stopping Recorder process...")
 
 	if r.recordCmd == nil || r.recordCmd.Process == nil {
 		log.Println("Recording FFmpeg process is not running")
 		return nil
 	}
+
+	log.Println("Stopping Recorder process...")
 
 	defer func() {
 		if r.CloseHook != nil {
@@ -197,7 +204,6 @@ func (r *Recorder) Close() error {
 
 	r.recordCmd = nil
 	r.stdout = nil
-	close(r.done)
 
 	return nil
 }
@@ -207,7 +213,7 @@ func (r *Recorder) handleContextCancel() {
 	defer r.Wg.Done()
 	<-r.ctx.Done()
 	log.Println("Context Done, Stopping Recorder")
-	r.Close()
+	_ = r.Close()
 }
 
 // showFfmpegLogs shows the ffmpeg logs.

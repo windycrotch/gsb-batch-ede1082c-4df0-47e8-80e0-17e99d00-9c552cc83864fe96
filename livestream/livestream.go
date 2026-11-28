@@ -32,6 +32,11 @@ type Livestream struct {
 	streamCmd *exec.Cmd
 	closeHook func() error
 
+	// closeOnce makes Close idempotent: the context-cancellation goroutine
+	// and an explicit pipeline teardown can both call it safely.
+	closeOnce sync.Once
+	closeErr  error
+
 	done   chan error
 	Closed bool
 
@@ -123,15 +128,25 @@ func (l *Livestream) StartStream() error {
 	return nil
 }
 
-// StopStream stops the stream.
+// StopStream stops the stream. It is idempotent: repeated or concurrent calls
+// share a single shutdown and return the same result.
 func (l *Livestream) Close() error {
-	if l.streamCmd == nil {
-		log.Println("Stream is not running")
-		return nil
-	}
+	l.closeOnce.Do(func() {
+		l.closeErr = l.shutdown()
+	})
 
+	return l.closeErr
+}
+
+// shutdown performs the actual one-time teardown of the stream process.
+func (l *Livestream) shutdown() error {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
+
+	if l.streamCmd == nil || l.streamCmd.Process == nil {
+		log.Println("Streaming FFmpeg process is not running")
+		return nil
+	}
 
 	log.Println("Stopping Stream process...")
 
@@ -142,11 +157,6 @@ func (l *Livestream) Close() error {
 			}
 		}
 	}()
-
-	if l.streamCmd == nil || l.streamCmd.Process == nil {
-		log.Println("Streaming FFmpeg process is not running")
-		return nil
-	}
 
 	if err := l.streamCmd.Process.Signal(os.Interrupt); err != nil {
 		return fmt.Errorf("failed to send interrupt signal: %v", err)
@@ -174,7 +184,6 @@ func (l *Livestream) Close() error {
 
 	l.streamCmd = nil
 	l.Closed = true
-	close(l.done)
 
 	return nil
 }
@@ -184,5 +193,5 @@ func (l *Livestream) HandleContextCancel() {
 	defer l.Wg.Done()
 	<-l.ctx.Done()
 	log.Println("Context Done, Stopping Stream")
-	l.Close()
+	_ = l.Close()
 }

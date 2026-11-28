@@ -2,11 +2,17 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/OmGuptaIND/config"
 	"github.com/OmGuptaIND/pipeline"
 )
+
+// ErrPipelineAlreadyRegistered is returned when a pipeline ID is added while an
+// entry (running, stopping or a finished tombstone) already occupies it.
+var ErrPipelineAlreadyRegistered = errors.New("pipeline id is already registered")
 
 var store *AppStore
 
@@ -15,15 +21,21 @@ type AppStore struct {
 	Pipelines map[string]*pipeline.Pipeline
 }
 
-// GetStore retrieves the store from the context, if ctx is nil it returns the global store.
+// GetStore retrieves the store from the context, if ctx is nil or the context
+// carries no store it falls back to the process-wide singleton so callers never
+// receive a nil store.
 func GetStore(ctx *context.Context) *AppStore {
 	if ctx == nil {
-		return store
+		return NewStore()
 	}
 
 	ctxStore, _ := (*ctx).Value(config.StoreKey).(*AppStore)
 
-	return ctxStore
+	if ctxStore != nil {
+		return ctxStore
+	}
+
+	return NewStore()
 }
 
 // NewStore creates a new store.
@@ -39,12 +51,20 @@ func NewStore() *AppStore {
 	return store
 }
 
-// AddPipeLine adds a recording to the store.
-func (s *AppStore) AddPipeLine(id string, p *pipeline.Pipeline) {
+// AddPipeLine adds a recording to the store. It refuses to overwrite an
+// existing entry so a new pipeline can never clobber one that is still
+// running, being stopped, or retained as a finished tombstone.
+func (s *AppStore) AddPipeLine(id string, p *pipeline.Pipeline) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if _, exists := s.Pipelines[id]; exists {
+		return fmt.Errorf("%w: %s", ErrPipelineAlreadyRegistered, id)
+	}
+
 	s.Pipelines[id] = p
+
+	return nil
 }
 
 // GetPipeline retrieves a recording from the store.

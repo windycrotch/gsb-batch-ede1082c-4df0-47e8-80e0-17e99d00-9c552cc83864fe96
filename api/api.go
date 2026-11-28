@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -48,6 +49,13 @@ func NewApiServer(ctx context.Context, opts ApiServerOptions) *ApiServer {
 	return apiServer
 }
 
+// NewApiServerWithPort is a convenience constructor binding the server to an
+// explicit port. It exists primarily so tests can pick a free port; the
+// production entry point remains NewApiServer.
+func NewApiServerWithPort(ctx context.Context, port int) *ApiServer {
+	return NewApiServer(ctx, ApiServerOptions{Port: port})
+}
+
 // Done returns a channel that will be closed when the server is done.
 func (a *ApiServer) Done() <-chan bool {
 	return a.done
@@ -78,12 +86,27 @@ func (a *ApiServer) startRecording(c fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusInternalServerError, "Failed to start recording pipeline")
 	}
 
+	// Start performs its own rollback on failure, so a non-nil error means
+	// every resource created during the attempt has already been reclaimed
+	// (or an explicit rollback failure was logged). Nothing is registered in
+	// the store until the whole pipeline is up.
 	if err := p.Start(); err != nil {
 		log.Println("Error Occured Starting Pipeline", err)
 		return fiber.NewError(fiber.StatusInternalServerError, "Failed to start recording pipeline")
 	}
 
-	store.GetStore(&a.ctx).AddPipeLine(p.ID, p)
+	// Register only after the whole pipeline is up. A collision means another
+	// entry (running, stopping or a tombstone) still owns the ID; roll the new
+	// one back rather than overwriting the in-flight pipeline.
+	if err := store.GetStore(&a.ctx).AddPipeLine(p.ID, p); err != nil {
+		log.Println("Failed to register pipeline", err)
+
+		if _, stopErr := p.Stop(); stopErr != nil {
+			log.Println("Error rolling back unregistered pipeline", stopErr)
+		}
+
+		return fiber.NewError(fiber.StatusConflict, "Pipeline id is already in use")
+	}
 
 	return c.JSON(StartRecordingResponse{
 		Status: "Recording Pipeline started",
@@ -102,18 +125,27 @@ func (a *ApiServer) stopRecording(c fiber.Ctx) error {
 	p, ok := store.GetStore(&a.ctx).GetPipeline(req.Id)
 
 	if !ok {
+		// The ID was never registered. Pipelines that finished stopping stay
+		// registered as tombstones, so this can only mean an unknown ID.
 		return fiber.NewError(fiber.StatusNotFound, "Pipeline not found")
 	}
 
 	resp, err := p.Stop()
 
-	if resp == nil || err != nil {
+	if err != nil {
+		if errors.Is(err, pipeline.ErrPipelineAlreadyStopped) {
+			// A previous stop call already finished the teardown. The pipeline
+			// is no longer stoppable; this is a client conflict, not a crash.
+			return fiber.NewError(fiber.StatusConflict, "Pipeline has already been stopped")
+		}
+
 		log.Println("Error Occured Stopping Pipeline", err)
 		return fiber.NewError(fiber.StatusInternalServerError, "Failed to stop recording pipeline")
 	}
 
-	store.GetStore(&a.ctx).RemovePipeline(p.ID)
-
+	// Keep the pipeline in the store as a tombstone: further stop calls must
+	// get a deterministic "already stopped" response instead of a misleading
+	// "not found", and the ID must never become stoppable again.
 	return c.JSON(StopRecordingResponse{
 		Status:       "Recording stopped",
 		Id:           p.ID,

@@ -30,6 +30,10 @@ type Display struct {
 	xvfb    *exec.Cmd
 	browser *chromeDisplay
 
+	// closeOnce guarantees Xvfb/Pulse are torn down exactly once even if
+	// Close is invoked from multiple teardown paths.
+	closeOnce sync.Once
+
 	*DisplayOptions
 }
 
@@ -230,17 +234,20 @@ func (d *Display) CloseChrome(id string) {
 	}
 }
 
-// Close stops the Xvfb server and Chrome.
+// Close stops the Xvfb server and Chrome. It is idempotent: only the first
+// call performs the teardown, later calls are no-ops.
 func (d *Display) Close() {
-	log.Println("Closing display...")
+	d.closeOnce.Do(func() {
+		log.Println("Closing display...")
 
-	if d.browser != nil {
-		d.browser.chromeCancel()
-	}
+		if d.browser != nil {
+			d.browser.chromeCancel()
+		}
 
-	d.Wg.Add(2)
-	go d.CloseXvfb()
-	go d.ClosePulseSink()
+		d.Wg.Add(2)
+		go d.CloseXvfb()
+		go d.ClosePulseSink()
+	})
 }
 
 // CloseXvfb stops the Xvfb server.

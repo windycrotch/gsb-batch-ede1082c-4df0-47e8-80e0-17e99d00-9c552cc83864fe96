@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"time"
 
@@ -133,6 +134,25 @@ func (a *AwsClient) CompletePartUpload(input *CloudUploadPartInput) (*CloudUploa
 	return &CloudUploadPartCompleted{
 		Recording_Url: &recordingUrl,
 	}, nil
+}
+
+// AbortMultipartUpload aborts the multipart upload session and releases all
+// parts that were uploaded so far. It is used during rollback when a pipeline
+// fails to start or the final merge cannot be completed.
+func (a *AwsClient) AbortMultipartUpload(input *CloudUploadPartInput) error {
+	_, err := a.s3Client.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
+		UploadId: aws.String(input.UploadId),
+		Bucket:   aws.String(a.bucketName),
+		Key:      input.StoragePath,
+	})
+
+	if err != nil {
+		return fmt.Errorf("failed to abort multipart upload: %v", err)
+	}
+
+	log.Printf("Multipart upload aborted, UploadId: %s, Key: %s\n", input.UploadId, *input.StoragePath)
+
+	return nil
 }
 
 // UploadFile uploads the file to the cloud, using AWS Uploader which streams the file to the cloud.
