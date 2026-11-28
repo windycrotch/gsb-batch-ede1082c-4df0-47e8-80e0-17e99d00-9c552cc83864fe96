@@ -50,6 +50,11 @@ default = ["core-models"]
 # 覆盖），解压缓存到 target/audio-cpp-prebuilt-cache/；找不到/下载失败/身份不符
 # 时回落到本地源码构建。配合 AUDIOCPP_PREBUILT_DIR 则始终使用本地目录。
 prebuilt = []
+# 测试/CI 专用：不编译、不链接任何 C++ 引擎，改用纯 Rust 的假 FFI 实现
+# （bindings.mock.rs）。供上层 audio-cpp 在“无网络、无 audio.cpp 子模块、无
+# 模型权重”的环境下用本地假事件源驱动流式事件路由的单元/集成测试。
+# 严禁在正式构建中启用：它产出的是桩实现，不做任何真实推理。
+mock-ffi = []
 # 引擎核心 + 内置 VAD 模型（silero_vad / marblenet_vad），已随上游源码
 # vendored 在 audio.cpp/assets/framework/models/，无需下载任何权重。
 # 这也是编译最快、开箱即用的最小编译集，适合仅用 VAD 或验证绑定链路的场景。

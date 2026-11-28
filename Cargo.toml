@@ -11,7 +11,7 @@
 
 [workspace]
 resolver = "3"
-members = ["audio-cpp-sys", "audio-cpp"]
+members = ["audio-cpp-sys", "audio-cpp", "audio-stream"]
 
 [workspace.package]
 version = "0.11.0"
@@ -40,6 +40,8 @@ hf-hub = { version = "1.0", default-features = false, features = ["blocking"] }
 
 # 内部 crate（版本随 workspace.package 统一升版）
 audio-cpp-sys = { version = "0.11.0", path = "audio-cpp-sys" }
+# 纯 Rust 流式事件路由核心（无 FFI 依赖，可独立用假事件源测试）。
+audio-stream = { version = "0.11.0", path = "audio-stream" }
 
 # =====================================================================
 # 工作区统一 lint 配置（所有成员 crate 继承）。

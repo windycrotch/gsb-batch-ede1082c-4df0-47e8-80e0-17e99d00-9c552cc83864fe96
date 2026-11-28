@@ -6,19 +6,29 @@
 //! - 流式（`RunMode::Streaming`）：`start()` → `process_audio()` → `finish()`，
 //!   期间通过事件回调或 `process_audio` 的返回值接收流事件。
 //!
-//! # 事件回调
+//! # 事件回调与轮次隔离
 //!
-//! 流式会话可在创建时调用 [`Session::set_event_callback`] 注册一个 Rust 闭包，
-//! shim 会在每个流事件发生时回传给该闭包（详见 `capi.h` 的
-//! `audiocpp_stream_event_cb`）。回调数据经 `Mutex` 保护，可从 C++ 侧线程调用。
+//! 流式事件的归属由一个纯 Rust 路由核心（[`audio_stream::EventRouter`]）
+//! 统一管理，C 侧只保留一个固定的 trampoline，回调的注册 / 热替换 / 轮次
+//! 切换全部在 Rust 侧完成，从而保证：
+//!
+//! - **热替换安全**：[`Session::set_event_callback`] 返回后，旧回调保证不再
+//!   被任何线程调用；替换瞬间正在执行的回调允许跑完，但后续事件只投递给
+//!   新回调。
+//! - **轮次隔离**：每次 `start` / `reset` 开启一个新“轮次”，新一轮事件进入
+//!   全新队列，上一轮残留事件不可能混入新一轮的收集结果。
+//! - **panic 安全**：回调内 panic 被捕获截停（panic 穿过 `extern "C"` 是
+//!   未定义行为），会话仍可继续处理后续音频，事件不丢不重。
+//!
+//! 路由核心与 C/FFI 解耦，可在不依赖模型权重的情况下用假事件源完整测试。
 
 use std::ffi::{CStr, c_char, c_void};
 use std::os::raw::c_int;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use audio_cpp_sys::*;
+use audio_stream::{EventRouter, RouteError};
 
 use crate::error::Error;
 use crate::ffi;
@@ -27,18 +37,15 @@ use crate::registry::RegistryGuard;
 use crate::request::IntoRequest;
 use crate::types::{Backend, RunMode, StreamEvent, StreamingPolicy, TaskKind, TaskResult};
 
-/// 事件回调的底层存储（box 在堆上，地址稳定，可跨线程）。
-struct EventSinkInner {
-    cb: Mutex<Box<dyn FnMut(StreamEvent) + Send>>,
-}
-
-/// shim 事件回调的 C 桥接函数。
+/// shim 事件回调的 C 桥接函数（trampoline）。
 ///
-/// `user_data` 指向 `EventSinkInner`。事件 JSON 由 shim 一次性构造，转为
-/// Rust 类型后交给用户闭包。
+/// 整个会话生命周期内 C 侧只绑定这一个函数，`user_data` 指向
+/// `Arc<EventRouter<StreamEvent>>` 的裸指针。事件 JSON 由 shim 一次性构造，
+/// 解析为 Rust 类型后交给路由器分发；具体投递给哪个回调、属于哪一轮，
+/// 完全由路由器决定。
 ///
-/// 用户闭包中的 panic 会被捕获并忽略，**不会**向上传播：panic 穿过
-/// `extern "C"` 是未定义行为，回调内 panic 一律在此截停。
+/// 用户闭包中的 panic 在路由器内部被捕获，**不会**传播到这里：panic 穿过
+/// `extern "C"` 是未定义行为，回调内 panic 一律在路由层截停。
 unsafe extern "C" fn stream_event_cb(
     user_data: *mut c_void,
     event_json: *const c_char,
@@ -47,41 +54,53 @@ unsafe extern "C" fn stream_event_cb(
     if user_data.is_null() || event_json.is_null() {
         return;
     }
-    // SAFETY: shim 保证 user_data 是 EventSinkInner 指针、event_json 是 NUL 结尾 JSON。
-    let inner = user_data.cast::<EventSinkInner>();
-    // SAFETY: 同上，event_json 是 NUL 结尾的 UTF-8 JSON。
+    // SAFETY: user_data 是 Session::from_raw 里 Arc::into_raw 产出的
+    // Arc<EventRouter> 裸指针，其独立所有权保证 router 在 Drop 配对回收前
+    // 始终有效；这里只借用、不增减引用计数。
+    let router = unsafe { &*user_data.cast::<EventRouter<StreamEvent>>() };
+    // SAFETY: shim 保证 event_json 是 NUL 结尾的 UTF-8 JSON。
     let json = unsafe { CStr::from_ptr(event_json) }
         .to_string_lossy()
         .into_owned();
+    // 事件 JSON 契约不符：忽略该事件（不影响会话其余事件的归属）。
     let Ok(event) = serde_json::from_str::<StreamEvent>(&json) else {
-        return; // 事件 JSON 契约不符：忽略
+        return;
     };
-    // SAFETY: 同上，inner 在会话生命周期内有效（EventSink 析构前回调已解绑）。
-    let mut guard =
-        unsafe { (*inner).cb.lock() }.unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = catch_unwind(AssertUnwindSafe(|| (guard)(event)));
+    router.dispatch(event);
+}
+
+/// 把路由层错误映射为高层 [`Error`]。
+fn map_route_error(err: RouteError<StreamEvent>) -> Error {
+    match err {
+        RouteError::InvalidState(msg) => Error::InvalidState(msg),
+        RouteError::Ffi(msg) => Error::Ffi(msg),
+        RouteError::Block { message, events } => Error::StreamingBlock { message, events },
+    }
+}
+
+/// 一次 process_audio 的路由层产出：同步 JSON 指针 + 该块收集到的事件。
+pub(crate) struct ProcessOutcome {
+    /// shim 同步返回的事件 JSON 指针（可能为空；所有权归调用方释放）。
+    sync_event_json: *mut c_char,
+    /// 该块经回调收集到的全部事件（恰好属于本块）。
+    events: Vec<StreamEvent>,
 }
 
 /// 任务会话。
 pub struct Session {
     raw: *mut audiocpp_session,
-    /// 事件回调的持有者；析构时负责释放并确保 C 侧不再引用。
-    /// 用 `Mutex` 保护指针本身，使 `set_event_callback` 能以 `&self` 调用
-    /// （内部可变性），从而在持有 `&Session` 的线程上注册回调。
-    event_sink: Mutex<Option<*mut EventSinkInner>>,
-    /// 串行化回调的装配 / 拆除 / 析构全过程：`set_event_callback` 与
-    /// `Drop` 都先持有它再动 `event_sink` 与 C 侧绑定，避免两线程并发
-    /// replace 造成“引擎指向 A、Rust 存 B”或 Box 泄漏。
-    sink_swap: Mutex<()>,
+    /// 流式事件路由核心。
+    router: Arc<EventRouter<StreamEvent>>,
+    /// 注册给 C 侧 trampoline 的 user_data：`Arc::into_raw(router.clone())`
+    /// 的独立所有权克隆，Drop 解绑 sink 后用配对的 `Arc::from_raw` 回收。
+    sink_user_data: *mut c_void,
     /// 共享持有 C 注册表：`Model` / `Registry` 先释放不影响会话继续工作。
     _guard: RegistryGuard,
     /// 创建会话时请求的计算后端（见 [`Session::backend`]）。
     backend: Backend,
 }
 
-// Session 持有回调 box（要求 Send）与 C 句柄。跨线程转移所有权是安全的，
-// 但用户应避免同时对同一会话做流式调用与回调锁内嵌套调用。
-// （`_guard` 本身是 Send 而非 Sync，`Session` 的 auto-trait 与之前一致。）
+// 裸指针字段不影响既有 Send 结论：router 本身 Send，C 句柄只做所有权转移。
 unsafe impl Send for Session {}
 
 impl Session {
@@ -91,13 +110,28 @@ impl Session {
         guard: RegistryGuard,
         backend: Backend,
     ) -> Self {
+        let router = EventRouter::<StreamEvent>::new();
+        // 注册唯一的 trampoline。给 C 侧一个*独立所有权*的 Arc 克隆
+        // （Arc::into_raw），其地址作为 user_data。这样即便 C 侧在解绑后仍
+        // 有在途回调持有该指针，router 也不会提前释放；Drop 中先解绑 sink、
+        // 再用配对的 Arc::from_raw 回收这份克隆，所有权闭合、无悬垂指针。
+        // SAFETY: 本指针由 Arc::into_raw 产生，且仅在 Drop 的 from_raw 中回收一次。
+        let sink_user_data = Arc::into_raw(router.clone()).cast::<c_void>() as *mut c_void;
+        unsafe {
+            audiocpp_session_set_event_sink(raw, Some(stream_event_cb), sink_user_data);
+        }
         Self {
             raw,
-            event_sink: Mutex::new(None),
-            sink_swap: Mutex::new(()),
+            router,
+            sink_user_data,
             _guard: guard,
             backend,
         }
+    }
+
+    /// 内部使用：获取路由核心引用（供 [`StreamingSession`] 复用）。
+    pub(crate) fn router(&self) -> &Arc<EventRouter<StreamEvent>> {
+        &self.router
     }
 
     /// 模型族名（借用的 C 字符串，即刻拷贝为 Rust 字符串）。
@@ -184,43 +218,21 @@ impl Session {
     /// （含 `set_event_callback`/`reset`，否则可能死锁）；回调内的 panic
     /// 会被捕获忽略，不会传播。
     ///
-    /// 以 `&self` 提供（内部有 `Mutex` 保护），因此可在持有 `&Session`
-    /// 的任意线程上注册 / 更换回调。同一个会话只保留一份回调。
+    /// 以 `&self` 提供（内部有路由锁保护），因此可在持有 `&Session`
+    /// 的任意线程上注册 / 更换回调。**热替换保证**：本方法返回后，旧回调
+    /// 不会再被任何线程调用；替换瞬间正在执行的回调允许跑完，但替换之后
+    /// 的事件只投递给新回调。同一个会话只保留一份回调。
     pub fn set_event_callback<F>(&self, cb: Option<F>)
     where
         F: FnMut(StreamEvent) + Send + 'static,
     {
-        let _swap = self
-            .sink_swap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 先清理旧回调，保证 C 侧不再引用旧的 user_data。
-        let old = self.event_sink_take();
-        if let Some(old) = old {
-            unsafe {
-                audiocpp_session_set_event_sink(self.raw, None, ptr::null_mut());
-                drop(Box::from_raw(old));
-            }
-        }
-        if let Some(cb) = cb {
-            let inner = Box::into_raw(Box::new(EventSinkInner {
-                cb: Mutex::new(Box::new(cb)),
-            }));
-            unsafe {
-                audiocpp_session_set_event_sink(
-                    self.raw,
-                    Some(stream_event_cb),
-                    inner.cast::<c_void>(),
-                );
-            }
-            *self
-                .event_sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inner);
-        }
+        self.router.set_user_callback(cb);
     }
 
     /// 开始一次流式任务（先 `prepare` 再进入流式读取循环）。
+    ///
+    /// 内部同时开启一个新的流式“轮次”：事件队列被整体换新，上一轮（若有）
+    /// 的残留事件被封口，不会进入新一轮结果。
     ///
     /// `request` 同 [`Session::prepare`]，类型化枚举或 JSON 字符串均可；
     /// 空请求传 `()`。
@@ -228,10 +240,19 @@ impl Session {
     /// # Errors
     ///
     /// 请求序列化失败、路径含 NUL，或 C ABI 调用失败时返回对应 [`Error`] 变体。
+    /// 底层 start 失败时不切换轮次，状态原样保留。
     pub fn start<R: IntoRequest>(&self, request: R) -> Result<(), Error> {
         let json = request.into_request()?.to_json()?;
         let req_c = ffi::cstring(&json)?;
-        ffi::check_rc(unsafe { audiocpp_session_start(self.raw, req_c.as_ptr() as *const c_char) })
+        let raw = self.raw;
+        self.router
+            .start_round(|| {
+                ffi::check_rc(unsafe {
+                    audiocpp_session_start(raw, req_c.as_ptr() as *const c_char)
+                })
+                .map_err(|_| ffi::last_error())
+            })
+            .map_err(map_route_error)
     }
 
     /// 将一段音频送入流式会话，返回该块触发的第一个事件（若有）。
@@ -240,9 +261,16 @@ impl Session {
     /// 起始采样点。若同时注册了事件回调，事件会经回调到达；返回值是
     /// shim 同步返回的事件 JSON。
     ///
+    /// 生命周期：仅在 `start` 之后、`finish` 之前可用；否则返回
+    /// [`Error::InvalidState`]（明确错误而非 panic）。底层处理失败时，
+    /// 该块已产生的事件随 [`Error::StreamingBlock`] 返回，不静默丢弃、
+    /// 也不计入下一块。
+    ///
     /// # Errors
     ///
-    /// C ABI 调用失败或返回的 JSON 无法解析时返回对应 [`Error`] 变体。
+    /// 非流式运行阶段返回 [`Error::InvalidState`]；C ABI 调用失败返回
+    /// [`Error::StreamingBlock`]（携带已产生事件）；返回 JSON 无法解析时
+    /// 返回对应 [`Error`] 变体。
     pub fn process_audio(
         &self,
         samples: &[f32],
@@ -250,24 +278,13 @@ impl Session {
         channels: i32,
         start_sample: i64,
     ) -> Result<Option<StreamEvent>, Error> {
-        let mut out: *mut c_char = ptr::null_mut();
-        // 空输入显式传 null，避免对悬垂指针做算术（C++ 侧视 count==0 跳过读取）。
-        let ptr = if samples.is_empty() {
-            ptr::null()
-        } else {
-            samples.as_ptr()
-        };
-        ffi::check_rc(unsafe {
-            audiocpp_session_process_audio(
-                self.raw,
-                ptr,
-                samples.len(),
-                sample_rate,
-                channels,
-                start_sample,
-                &mut out,
-            )
-        })?;
+        // 与 StreamingSession::push_audio 共用同一个块驱动，保证一条调用路径
+        // 只取一次路由块锁，不存在嵌套 run_block 的重入死锁。
+        let outcome = self.drive_process_audio(samples, sample_rate, channels, start_sample)?;
+        let out = outcome.sync_event_json;
+
+        // 同步返回的事件（shim 的 out 指针）。注意：该事件通常也已经由
+        // 回调路径分发过；这里只解析 shim 的同步返回值，不重复投递。
         if out.is_null() {
             return Ok(None);
         }
@@ -275,20 +292,79 @@ impl Session {
         Ok(Some(serde_json::from_str(&json).map_err(Error::from)?))
     }
 
+    /// 一次 process_audio 的路由层产出由模块级 [`ProcessOutcome`] 承载。
+    ///
+    /// 在路由块锁保护下执行一次底层 process_audio。
+    ///
+    /// 这是 `process_audio` 与 `StreamingSession::push_audio` 的共同实现：
+    /// 块队列的清空 / 排空、阶段校验、底层错误抢救全部在此一次性完成，
+    /// 任何上层入口都不会重复取块锁。
+    pub(crate) fn drive_process_audio(
+        &self,
+        samples: &[f32],
+        sample_rate: i32,
+        channels: i32,
+        start_sample: i64,
+    ) -> Result<ProcessOutcome, Error> {
+        let mut out: *mut c_char = ptr::null_mut();
+        // 空输入显式传 null，避免对悬垂指针做算术（C++ 侧视 count==0 跳过读取）。
+        let ptr = if samples.is_empty() {
+            ptr::null()
+        } else {
+            samples.as_ptr()
+        };
+        let len = samples.len();
+        let raw = self.raw;
+        let outcome = self
+            .router
+            .run_block(|| {
+                ffi::check_rc(unsafe {
+                    audiocpp_session_process_audio(
+                        raw,
+                        ptr,
+                        len,
+                        sample_rate,
+                        channels,
+                        start_sample,
+                        &mut out,
+                    )
+                })
+                .map_err(|_| ffi::last_error())
+            })
+            .map_err(map_route_error)?;
+        Ok(ProcessOutcome {
+            sync_event_json: out,
+            events: outcome.events,
+        })
+    }
+
     /// 结束流式会话，返回最终 TaskResult。
+    ///
+    /// 必须在 `start` 之后调用；重复 `finish` 或未 `start` 时返回
+    /// [`Error::InvalidState`] 而非 panic。
     ///
     /// # Errors
     ///
-    /// C ABI 调用失败或返回的 JSON 无法解析时返回对应 [`Error`] 变体。
-    /// `check_rc` 通过却无 payload 属于 shim 违约，同样报错而非伪造空结果。
+    /// 阶段非法返回 [`Error::InvalidState`]；C ABI 调用失败或返回的 JSON
+    /// 无法解析时返回对应 [`Error`] 变体。`check_rc` 通过却无 payload 属于
+    /// shim 违约，同样报错而非伪造空结果。
     pub fn finish(&self) -> Result<TaskResult, Error> {
-        let mut out: *mut c_char = ptr::null_mut();
-        ffi::check_rc(unsafe { audiocpp_session_finish(self.raw, &mut out) })?;
-        if out.is_null() {
-            return Err(Error::Ffi(ffi::last_error()));
-        }
-        let json = unsafe { ffi::take_string(out)? };
-        serde_json::from_str(&json).map_err(Error::from)
+        let raw = self.raw;
+        // finish_round 把闭包的 String 错误包成 RouteError；成功值是已解析的
+        // TaskResult（JSON 解析在闭包内完成，失败以 String 上抛）。
+        self.router
+            .finish_round(|| {
+                let mut out: *mut c_char = ptr::null_mut();
+                ffi::check_rc(unsafe { audiocpp_session_finish(raw, &mut out) })
+                    .map_err(|_| ffi::last_error())?;
+                if out.is_null() {
+                    return Err(ffi::last_error());
+                }
+                // SAFETY: out 非空，是 shim 返回且尚未释放的 char*。
+                let json = unsafe { ffi::take_string(out) }.map_err(|e| e.to_string())?;
+                serde_json::from_str(&json).map_err(|e| e.to_string())
+            })
+            .map_err(map_route_error)
     }
 
     /// 离线执行一次请求，返回 TaskResult。
@@ -315,48 +391,47 @@ impl Session {
 
     /// 重置流式会话内部状态（可复用会话对象重新开始）。
     ///
+    /// 内部同时封口当前流式轮次并换新队列：reset 成功后，上一轮尚未排空
+    /// 的事件与本路由器脱钩，再次 `start` 的新一轮事件不会出现在上一轮的
+    /// 收集结果里。底层 reset 失败时不封口，状态原样保留。
+    ///
     /// # Errors
     ///
     /// C ABI 调用失败时返回对应 [`Error`] 变体。
     pub fn reset(&self) -> Result<(), Error> {
-        ffi::check_rc(unsafe { audiocpp_session_reset(self.raw) })
-    }
-
-    /// 取出并归还事件回调指针（内部用；调用方负责释放）。
-    fn event_sink_take(&self) -> Option<*mut EventSinkInner> {
-        self.event_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        let raw = self.raw;
+        self.router
+            .reset_round(|| {
+                ffi::check_rc(unsafe { audiocpp_session_reset(raw) }).map_err(|_| ffi::last_error())
+            })
+            .map_err(map_route_error)
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // 与 set_event_callback 互斥：先解绑再释放，避免并发 replace 错配。
-        // 注意：析构时必须已无在途回调（调用方不得在流式调用并发时 drop），
-        // 否则 C++ 工作线程的在途回调仍可能引用已释放的 user_data。
-        let _swap = self
-            .sink_swap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 先清除事件回调，避免 C 侧在会话析构后再引用 user_data。
-        if let Some(inner) = self.event_sink_take() {
-            unsafe {
-                audiocpp_session_set_event_sink(self.raw, None, ptr::null_mut());
-                drop(Box::from_raw(inner));
-            }
-        }
+        // 1) 先解绑 C 侧 sink：此后正常路径下 C 侧不再调用 trampoline。
         unsafe {
+            audiocpp_session_set_event_sink(self.raw, None, ptr::null_mut());
             audiocpp_session_free(self.raw);
+        }
+        // 2) 回收注册给 C 侧的 Arc 独立所有权克隆。即便存在极端情况下仍在
+        //    途的回调持有该裸指针，Arc 引用计数也会兜到其结束才释放 router，
+        //    不会出现悬垂 user_data。
+        // SAFETY: sink_user_data 由 from_raw 中的 Arc::into_raw 产生且只在此回收一次。
+        unsafe {
+            drop(Arc::from_raw(
+                self.sink_user_data.cast::<EventRouter<StreamEvent>>(),
+            ));
         }
     }
 }
 
 /// 流式会话的便捷封装。
 ///
-/// 包装一个 [`Session`]，自动注册内部事件收集器，把 shim 的逐事件回调
-/// 缓冲为 Vec，使调用方无需手动管理回调 + 锁。典型用法（流式 ASR）：
+/// 包装一个 [`Session`]，在路由核心上安装内部**收集器回调**，把 shim 的
+/// 逐事件回调按轮次缓冲为队列，使调用方无需手动管理回调 + 锁。典型用法
+/// （流式 ASR）：
 ///
 /// ```
 /// use audio_cpp::{Backend, Model, Registry, Request, RunMode, TaskKind};
@@ -383,26 +458,33 @@ impl Drop for Session {
 /// ```
 ///
 /// 与底层 [`Session::process_audio`] 不同，`push_audio` 返回该块触发的
-/// **所有**事件（经内部回调收集），而不是单个事件。不消费音频块的模型族
-/// （如流式 TTS）可跳过 `push_audio`，直接 `start` → `finish`。
+/// **所有**事件（经内部收集器按轮次收集），而不是单个事件。事件归属由
+/// 路由核心保证：每块事件精确归属本块、每轮事件精确归属本轮，换回调 /
+/// reset 不串味。不消费音频块的模型族（如流式 TTS）可跳过 `push_audio`，
+/// 直接 `start` → `finish`。
 pub struct StreamingSession {
     session: Session,
-    events: Arc<Mutex<Vec<StreamEvent>>>,
 }
 
 unsafe impl Send for StreamingSession {}
 
 impl StreamingSession {
     /// 从现有会话包装（流式任务）。
+    ///
+    /// 安装一个收集器回调：路由器分发事件时把它压入“当前轮队列”。轮次切换
+    /// 由路由器在 `start`/`reset` 内部完成，收集器本身无需更换，因此不依赖
+    /// 调用方在每轮重新注册回调。
     pub fn from_session(session: Session) -> Self {
-        let events: Arc<Mutex<Vec<StreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = events.clone();
-        session.set_event_callback(Some(move |ev| {
-            if let Ok(mut v) = sink.lock() {
-                v.push(ev);
-            }
-        }));
-        Self { session, events }
+        // 收集器：把事件压入路由器分发时快照的当前轮队列。Arc 队列身份在
+        // 轮次切换时整体换新，旧轮事件天然无法进入新轮队列。
+        session.router().set_collector_callback(Some(
+            |ev: StreamEvent, queue: &Arc<std::sync::Mutex<Vec<StreamEvent>>>| {
+                if let Ok(mut v) = queue.lock() {
+                    v.push(ev);
+                }
+            },
+        ));
+        Self { session }
     }
 
     /// 从模型创建流式会话并包装（等价于
@@ -430,7 +512,7 @@ impl StreamingSession {
         Ok(Self::from_session(session))
     }
 
-    /// 开始流式任务（等价于 [`Session::start`]）。
+    /// 开始流式任务（等价于 [`Session::start`]），同时开启新轮次、换新队列。
     ///
     /// # Errors
     ///
@@ -441,13 +523,16 @@ impl StreamingSession {
 
     /// 送入一段音频，返回该块触发的全部流事件。
     ///
-    /// 等价于先清空内部缓冲、调用 [`Session::process_audio`]、再取出缓冲
-    /// 中的全部事件。`samples` 为 `float` 采样，`start_sample` 为相对输入
-    /// 流的起始采样点。
+    /// 事件经路由核心的块串行逻辑收集：清空当前轮队列 → 调用底层
+    /// [`Session::process_audio`] → 排空队列。因此返回的 `Vec` 恰好包含
+    /// 本块触发的事件，不会混入其他块或其他轮次。
     ///
     /// # Errors
     ///
-    /// C ABI 调用失败时返回对应 [`Error`] 变体。
+    /// 非 `start..finish` 阶段返回 [`Error::InvalidState`]（如 `finish` 之后
+    /// 再推送，得到明确错误而非 panic）；底层处理失败时返回
+    /// [`Error::StreamingBlock`]，其 `events` 携带该块报错前已产生的事件，
+    /// 不静默丢弃、也不计入下一块。
     pub fn push_audio(
         &self,
         samples: &[f32],
@@ -455,48 +540,46 @@ impl StreamingSession {
         channels: i32,
         start_sample: i64,
     ) -> Result<Vec<StreamEvent>, Error> {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.session
-            .process_audio(samples, sample_rate, channels, start_sample)?;
-        Ok(self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect())
+        // 复用 Session 的块驱动：一次调用只取一次路由块锁，块队列的清空/
+        // 排空与错误抢救由路由核心统一保证，避免与 process_audio 各自加锁。
+        let outcome =
+            self.session
+                .drive_process_audio(samples, sample_rate, channels, start_sample)?;
+        // shim 同步返回值（若有）在 StreamingSession 场景忽略并释放：事件已由
+        // 收集器回调进入队列并体现在 events，避免同一事件重复暴露。
+        if !outcome.sync_event_json.is_null() {
+            unsafe { ffi::take_string(outcome.sync_event_json)? };
+        }
+        Ok(outcome.events)
     }
 
     /// 结束流式会话，返回最终结果（等价于 [`Session::finish`]）。
     ///
     /// # Errors
     ///
-    /// C ABI 调用失败时返回对应 [`Error`] 变体。
+    /// 阶段非法或 C ABI 调用失败时返回对应 [`Error`] 变体。
     pub fn finish(&self) -> Result<TaskResult, Error> {
         self.session.finish()
     }
 
-    /// 重置会话（等价于 [`Session::reset`]），并清空内部缓冲。
+    /// 重置会话（等价于 [`Session::reset`]），并封口当前轮、换新事件队列。
+    ///
+    /// reset 成功后上一轮残留事件与本会话脱钩；再次 `start` 的新一轮事件
+    /// 不会出现在上一轮收集结果里，无需调用方手动清空。
     ///
     /// # Errors
     ///
     /// C ABI 调用失败时返回对应 [`Error`] 变体。
     pub fn reset(&self) -> Result<(), Error> {
-        self.session.reset()?;
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        Ok(())
+        self.session.reset()
     }
 
     /// 底层会话引用。
     ///
     /// 注意：经此引用调用 [`Session::set_event_callback`] 会替换
-    /// [`StreamingSession`] 的内部事件收集器，导致 `push_audio` 收不到事件。
-    /// 如需自定义回调，请直接使用 [`Session`] 而非本包装。
+    /// [`StreamingSession`] 的内部收集器（路由核心只保留一份回调），导致
+    /// `push_audio` 收不到事件。如需自定义回调，请直接使用 [`Session`]
+    /// 而非本包装。
     pub fn session(&self) -> &Session {
         &self.session
     }

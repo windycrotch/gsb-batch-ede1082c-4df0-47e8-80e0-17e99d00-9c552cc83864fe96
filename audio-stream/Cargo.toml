@@ -1,0 +1,13 @@
+[package]
+name = "audio-stream"
+description = "纯 Rust 的流式事件路由核心：按流式轮次（generation）隔离事件，支持回调热替换、重置隔离与 panic 安全，不依赖任何 C/FFI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

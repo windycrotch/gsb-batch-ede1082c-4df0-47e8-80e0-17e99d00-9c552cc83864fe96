@@ -261,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "mock-ffi"))]
     fn model_outlives_registry() {
         // G5：Model 共享持有 C 注册表，Registry 先释放后模型仍可继续使用。
         // 用上游自带的 silero 内置权重（构建本 crate 必需 submodule，路径稳定）。

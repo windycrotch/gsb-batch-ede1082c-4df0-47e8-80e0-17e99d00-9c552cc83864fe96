@@ -18,6 +18,7 @@ repository.workspace = true
 
 [dependencies]
 audio-cpp-sys = { workspace = true }
+audio-stream = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -35,6 +36,10 @@ hf-hub = { workspace = true }
 
 [features]
 default = ["core-models"]
+# 测试/CI 专用：转发 audio-cpp-sys 的纯 Rust 假 FFI，使本 crate 可在无网络、
+# 无 audio.cpp 子模块、无模型权重的环境下跑流式事件路由的单元/集成测试。
+# 严禁用于正式构建（桩实现，不做真实推理）。
+mock-ffi = ["audio-cpp-sys/mock-ffi"]
 # 转发给 audio-cpp-sys：启用 prebuilt 自动下载（见其 Cargo.toml 说明）。
 prebuilt = ["audio-cpp-sys/prebuilt"]
 # 转发给 audio-cpp-sys 的模型组合 / 后端 feature。

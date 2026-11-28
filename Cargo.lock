@@ -75,6 +75,7 @@ name = "audio-cpp"
 version = "0.11.0"
 dependencies = [
  "audio-cpp-sys",
+ "audio-stream",
  "hf-hub",
  "serde",
  "serde_json",
@@ -94,6 +95,13 @@ dependencies = [
  "serde_json",
  "tar",
  "ureq",
+]
+
+[[package]]
+name = "audio-stream"
+version = "0.11.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

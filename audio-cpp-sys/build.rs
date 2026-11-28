@@ -562,13 +562,31 @@ fn generate_bindings(manifest_dir: &Path, out_dir: &Path, os: &str) {
 }
 
 fn main() {
-    // docs.rs 专用旁路（必须放最前）：沙箱无网络，且 crates.io 包不含
+    // mock-ffi 测试旁路（必须放最前，先于 DOCS_RS）：不编译/链接任何 C++，
+    // 直接把纯 Rust 假绑定拷入 OUT_DIR。供无网络/无子模块/无权重环境下的
+    // 上层单元/集成测试使用；正式构建切勿启用本 feature。
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    if cfg!(feature = "mock-ffi") {
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=bindings.mock.rs");
+        let manifest_dir =
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置"));
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR 未设置"));
+        std::fs::copy(
+            manifest_dir.join("bindings.mock.rs"),
+            out_dir.join("bindings.rs"),
+        )
+        .expect("拷贝 mock 绑定失败");
+        // 不输出任何 rustc-link-lib：全部符号由 bindings.mock.rs 的 Rust 函数提供。
+        return;
+    }
+
+    // docs.rs 专用旁路：沙箱无网络，且 crates.io 包不含
     // `audio.cpp` 子模块源码，既做不了 CMake 构建也跑不了 bindgen（缺上游
     // 头文件）。rustdoc 只需类型声明、无需链接，此处直接把随包附带的预生成
     // 绑定（`bindings.docsrs.rs`，与 `generate_bindings` 产物等价）拷入
     // OUT_DIR 后返回，不输出任何链接指令。
     // `rerun-if-env-changed` 让 DOCS_RS 开/关都触发重跑，避免正常构建误用 stub。
-    println!("cargo:rerun-if-env-changed=DOCS_RS");
     if env::var("DOCS_RS").is_ok() {
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed=bindings.docsrs.rs");
