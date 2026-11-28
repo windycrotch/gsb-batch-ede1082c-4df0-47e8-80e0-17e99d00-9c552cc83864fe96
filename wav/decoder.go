@@ -5,7 +5,9 @@ package wav
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"zikichombo.org/sound"
@@ -15,25 +17,47 @@ import (
 
 // Decoder encapsulates state for decoding and seeking
 // a (pcm) wav file.
+//
+// A Decoder is safe for concurrent use.  Concurrent calls are
+// serialized, so the observable effect is that of some sequential
+// interleaving of the calls; each call sees the position established
+// by all calls which completed before it.
 type Decoder struct {
+	mu sync.Mutex
+
 	fmt    *Format
 	dChunk *chunk
 
-	r    ReadSeekerCloser
-	buf  []byte
-	p    int // buffer index
-	e    int // end of buffer (can be less than last bit of data)
-	n    int // number of buffers preceding current one
-	frms int // number of decoded frames
-	nFrm int // number of frames
-	//dFunc     func([]byte) float64
-	byteDepth int // byte depth
+	r   ReadSeekerCloser
+	buf []byte
+
+	// bpf is the number of bytes in one frame (all channels).
+	bpf int64
+	// byteDepth is the number of bytes in one sample of one channel.
+	byteDepth int
+
+	// bufStart is the frame index of the first frame held in buf.
+	bufStart int64
+	// bufFrames is the number of complete frames held in buf.
+	bufFrames int
+
+	// pos is the frame index of the next frame to be returned by Receive.
+	pos int64
+	// nFrm is the total number of frames in the data chunk.
+	nFrm int64
+
+	closed bool
 }
 
+// ReadSeekerCloser is the underlying file abstraction used by a Decoder.
 type ReadSeekerCloser interface {
 	io.ReadSeeker
 	io.Closer
 }
+
+// ErrDecoderClosed is returned by Decoder methods which would need to
+// access the underlying file after the Decoder has been closed.
+var ErrDecoderClosed = errors.New("wav: decoder closed")
 
 // NewDecoder creates a decoder from a wav file (seekable, readable).
 func NewDecoder(r ReadSeekerCloser) (*Decoder, error) {
@@ -53,28 +77,33 @@ func NewDecoder(r ReadSeekerCloser) (*Decoder, error) {
 	if e != nil {
 		return nil, e
 	}
+	if f.Channels() <= 0 {
+		return nil, fmt.Errorf("wav: invalid number of channels: %d", f.Channels())
+	}
+	if f.Bytes() <= 0 {
+		return nil, fmt.Errorf("wav: invalid sample codec %s", f.Codec)
+	}
 	dc, e := riff.findChunk(r, _dat4Cc)
 	if e != nil {
 		return nil, e
 	}
-	nFrm := dc.length / (f.Bytes() * f.Channels())
-
-	//df := f.Decoder()
-	bd := int(f.Bytes())
 	frameSize := f.Bytes() * f.Channels()
+	if frameSize <= 0 {
+		return nil, fmt.Errorf("wav: invalid frame size %d", frameSize)
+	}
+	nFrm := int64(dc.length) / int64(frameSize)
+
 	bufSize := frameSize * 1024
-	buf := make([]byte, bufSize)
 	res := &Decoder{
-		fmt:    f,
-		dChunk: dc,
-		r:      r,
-		buf:    buf,
-		p:      0,
-		e:      0,
-		n:      0,
-		nFrm:   nFrm,
-		//dFunc:     df,
-		byteDepth: bd}
+		fmt:       f,
+		dChunk:    dc,
+		r:         r,
+		buf:       make([]byte, bufSize),
+		bpf:       int64(frameSize),
+		byteDepth: f.Bytes(),
+		bufStart:  0,
+		nFrm:      nFrm,
+	}
 	return res, nil
 }
 
@@ -94,114 +123,158 @@ func (d *Decoder) Channels() int {
 	return d.fmt.Channels()
 }
 
+// Receive implements sound.Source.
+//
+// The samples returned always come from the frames following the most
+// recently established seek position (or the previously read frames if
+// no seek has occurred).  At or past the end of the data chunk, Receive
+// returns io.EOF and no samples.
 func (d *Decoder) Receive(dst []float64) (int, error) {
 	nC := d.Channels()
 	if len(dst)%nC != 0 {
 		return 0, sound.ErrChannelAlignment
 	}
-	var err error
-	var c, f int
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrDecoderClosed
+	}
 	nF := len(dst) / nC
-	for i := range dst {
-		dst[c*nF+f], err = d.sample()
-		if err == io.EOF {
+	for i := 0; i < nF; i++ {
+		if d.pos >= d.nFrm {
 			if i == 0 {
 				return 0, io.EOF
 			}
-			return f, nil
+			return i, nil
 		}
-		if err != nil {
-			return 0, err
+		if d.pos < d.bufStart || d.pos >= d.bufStart+int64(d.bufFrames) {
+			if err := d.fill(); err != nil {
+				if i == 0 {
+					if err == io.EOF {
+						return 0, io.EOF
+					}
+					return 0, err
+				}
+				return i, nil
+			}
 		}
-		c++
-		if c == nC {
-			c = 0
-			f++
+		off := int((d.pos - d.bufStart) * d.bpf)
+		for c := 0; c < nC; c++ {
+			var vs [1]float64
+			start := off + c*d.byteDepth
+			d.fmt.Codec.Decode(vs[:], d.buf[start:start+d.byteDepth])
+			dst[c*nF+i] = vs[0]
 		}
+		d.pos++
 	}
-	return f, nil
+	return nF, nil
 }
 
-func (d *Decoder) sample() (float64, error) {
-	p, rd := d.p>>1, d.p&1 == 1
-	if !rd {
-		n, e := d.r.Read(d.buf)
-		if n > 0 {
-			d.e = n
-		} else if e == nil {
-			panic("read with 0 bytes no error")
-		} else {
-			return 0, e
+// fill reads the next block of audio into d.buf starting at frame d.pos.
+// d.pos is not changed; decoding is done by Receive.
+func (d *Decoder) fill() error {
+	if d.pos >= d.nFrm {
+		return io.EOF
+	}
+	off := d.dChunk.start + chunkHdrSize + d.pos*d.bpf
+	if _, err := d.r.Seek(off, io.SeekStart); err != nil {
+		return err
+	}
+	// Do not read past the end of the data chunk; trailing chunks (if
+	// any) are not audio.
+	want := int64(len(d.buf))
+	if rem := (d.nFrm - d.pos) * d.bpf; rem < want {
+		want = rem
+	}
+	if want <= 0 {
+		return io.EOF
+	}
+	total := 0
+	var readErr error
+	for int64(total) < want {
+		n, err := d.r.Read(d.buf[total:want])
+		total += n
+		if err != nil {
+			readErr = err
+			break
+		}
+		if n == 0 {
+			break
 		}
 	}
-	// here we have successfully read sometime in the past.
-	q := p + d.byteDepth
-	var vs [1]float64
-	d.Codec().Decode(vs[:], d.buf[p:q])
-	s := vs[0]
-	//s := d.dFunc(d.buf[p:q])
-	//fmt.Printf("decoded %d from buffer[%d:%d]\n", s, p, q)
-	if q == d.e {
-		d.p = 0
-		d.n++ // more precise: d.n += d.e and reinterpret d.n elsewhere?
-	} else {
-		d.p = (q << 1) | 1
+	frames := total / int(d.bpf)
+	if frames == 0 {
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		return io.EOF
 	}
-	d.frms++
-
-	return s, nil
+	d.bufStart = d.pos
+	d.bufFrames = frames
+	return nil
 }
 
 // sound.Seeker methods
 
+// Pos returns the frame index which the next call to Receive will read.
 func (d *Decoder) Pos() int64 {
-	q := int64((d.p >> 1)) / d.bpf()
-	o := int64(d.n*len(d.buf)) / d.bpf()
-	return int64(q + o)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pos
 }
 
 func (d *Decoder) When() time.Duration {
-	p := d.Pos()
-	return time.Duration(p) * d.fdur()
+	return time.Duration(d.Pos()) * d.fdur()
 }
 
 func (d *Decoder) Len() int64 {
-	return int64(d.nFrm)
+	return d.nFrm
 }
 
 func (d *Decoder) Duration() time.Duration {
 	return time.Duration(d.Len()) * d.fdur()
 }
 
+// Seek positions the decoder at frame f.
+//
+// Seeking past the end of the data positions the decoder at the end,
+// so that a subsequent Receive returns io.EOF.  Negative frame indices
+// are rejected.
 func (d *Decoder) Seek(f int64) error {
-	bpf := d.bpf()
-	fpb := int64(len(d.buf)) / bpf
-	nBuf := f / fpb
-	m := f % fpb
-	rd := d.p&1 == 1
-
-	if e := d.dChunk.Seek(d.r, nBuf*int64(len(d.buf))); e != nil {
-		return e
+	if f < 0 {
+		return fmt.Errorf("wav: cannot seek to negative frame %d", f)
 	}
-	if d.n == int(nBuf) && rd {
-		d.p = int(((m * bpf) << 1) | 1)
-		return nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrDecoderClosed
 	}
-	d.n = int(nBuf)
-	d.p = int((m * bpf) << 1)
+	if f > d.nFrm {
+		f = d.nFrm
+	}
+	d.pos = f
+	// Invalidate any cached audio: the next Receive must read from the
+	// seek destination, not from a buffer left over from before the seek.
+	d.bufFrames = 0
 	return nil
 }
 
+// Close releases the underlying file.  After Close, Receive and Seek
+// return ErrDecoderClosed and no longer touch the underlying file.
+// Close is idempotent.
 func (d *Decoder) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	d.closed = true
+	d.bufFrames = 0
 	return d.r.Close()
 }
 
 func (d *Decoder) SeekDur(dur time.Duration) error {
 	return d.Seek(int64(dur / d.fdur()))
-}
-
-func (d *Decoder) bpf() int64 {
-	return int64(d.fmt.Bytes()) * int64(d.fmt.Channels())
 }
 
 func (d *Decoder) fdur() time.Duration {

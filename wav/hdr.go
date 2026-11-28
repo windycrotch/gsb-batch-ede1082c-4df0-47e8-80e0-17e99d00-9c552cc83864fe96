@@ -19,8 +19,8 @@ type hdr struct {
 // Read reads the header returning an error if the format is unexpected.
 func (h *hdr) Read(r io.Reader) error {
 	buf := make([]byte, 12)
-	n, e := r.Read(buf)
-	if e != nil && e != io.EOF {
+	n, e := io.ReadFull(r, buf)
+	if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
 		return e
 	}
 	if n != 12 {

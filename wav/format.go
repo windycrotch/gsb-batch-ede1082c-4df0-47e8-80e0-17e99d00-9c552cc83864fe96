@@ -92,8 +92,8 @@ func ParseFormat(r io.Reader, N int) (*Format, error) {
 		return nil, fmt.Errorf("format chunk too small: %d", N)
 	}
 	buf := make([]byte, N)
-	n, e := r.Read(buf)
-	if e != nil && e != io.EOF {
+	n, e := io.ReadFull(r, buf)
+	if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
 		return nil, e
 	}
 	if n != N {

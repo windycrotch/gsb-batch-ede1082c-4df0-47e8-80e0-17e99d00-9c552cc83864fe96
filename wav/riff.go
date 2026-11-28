@@ -36,14 +36,8 @@ type chunk struct {
 
 func readChunk(r io.Reader, off int64) (*chunk, error) {
 	var buf [8]byte
-	ttl, n := 0, 0
-	var err error
-	for ttl < 8 {
-		n, err = r.Read(buf[ttl:])
-		if err != nil {
-			return nil, err
-		}
-		ttl += n
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return nil, err
 	}
 	c := &chunk{}
 	copy(c.fourCc[:], buf[:4])
@@ -122,7 +116,7 @@ func readRiff(r io.Reader) (*chunk, fourCc, error) {
 	if string(riff.fourCc[:]) != "RIFF" {
 		return nil, fcc, errors.New("not a riff file")
 	}
-	n, e := r.Read(fcc[:])
+	n, e := io.ReadFull(r, fcc[:])
 	if e != nil {
 		return nil, fcc, e
 	}
