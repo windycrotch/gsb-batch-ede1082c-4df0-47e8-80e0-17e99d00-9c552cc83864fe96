@@ -162,14 +162,16 @@ func (ss *serverState) volumeCommand() ssh.Command {
 		Usage: "volume",
 		Info:  "set the playback volume",
 		ExecFunc: func(args []string) (string, bool) {
-			var ok bool
-			ss.volume, ok = parseFloatParam(args, 0)
+			volume, ok := parseFloatParam(args, 0)
 			if !ok {
 				return "", false
 			}
-			if err := ss.sender.SendMessage(&comm.SetVolumeRequest{Volume: ss.volume}); err != nil {
-				return fmt.Sprintf("failed to set volume to %.3f: %v", ss.volume, err), true
+			ss.pausesMutex.Lock()
+			defer ss.pausesMutex.Unlock()
+			if err := ss.sender.SendMessage(&comm.SetVolumeRequest{Volume: volume}); err != nil {
+				return fmt.Sprintf("failed to set volume to %.3f: %v", volume, err), true
 			}
+			ss.volume = volume
 			return fmt.Sprintf("setting volume to %.3f", ss.volume), true
 		},
 	}

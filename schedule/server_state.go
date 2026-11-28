@@ -20,30 +20,39 @@ type serverState struct {
 
 	newestSong *comm.NewSongInfo
 
-	pauses      []*comm.PauseInfo
+	pauses []*comm.PauseInfo
+	// pausesMutex guards pauses, newestSong and volume. It ensures the state,
+	// which is resent to newly subscribed clients, is always consistent with
+	// the current playback position.
 	pausesMutex sync.RWMutex
 }
 
+// sendVolume resends the current volume to s. ss.pausesMutex must be held.
 func (ss *serverState) sendVolume(s comm.MessageSender) {
 	s.SendMessage(&comm.SetVolumeRequest{Volume: ss.volume})
 }
 
+// sendNewestSong resends the newest song to s. ss.pausesMutex must be held.
 func (ss *serverState) sendNewestSong(s comm.MessageSender) {
 	if ss.newestSong != nil {
 		s.SendMessage(ss.newestSong)
 	}
 }
 
+// sendPauses resends all pauses, which still affect playback, to s.
+// ss.pausesMutex must be held.
 func (ss *serverState) sendPauses(s comm.MessageSender) {
-	ss.pausesMutex.RLock()
 	for _, p := range ss.pauses {
 		s.SendMessage(p)
 	}
-	ss.pausesMutex.RUnlock()
 }
 
 func (ss *serverState) createClientHandler() func(comm.Channel, comm.MessageSender) {
 	return func(c comm.Channel, s comm.MessageSender) {
+		// hold the lock while resending, so the client receives one consistent
+		// snapshot: first the volume, then the current song, last the pauses
+		ss.pausesMutex.RLock()
+		defer ss.pausesMutex.RUnlock()
 		switch c {
 		case comm.Channel_AUDIO:
 			ss.sendVolume(s)
@@ -77,7 +86,7 @@ func (ss *serverState) createNewSongHandler() func(uint64, string, int64) {
 
 		md := ss.metadataProvider.CollectMetadata(filename)
 
-		ss.newestSong = &comm.NewSongInfo{
+		song := &comm.NewSongInfo{
 			FirstSampleOfSongIndex: startSampleIndex,
 			SongFileName:           filename,
 			SongLength:             songLength,
@@ -88,7 +97,18 @@ func (ss *serverState) createNewSongHandler() func(uint64, string, int64) {
 				Album:  md.Album,
 			},
 		}
-		ss.sender.SendMessage(ss.newestSong)
+
+		ss.pausesMutex.Lock()
+		defer ss.pausesMutex.Unlock()
+
+		ss.newestSong = song
+		// drop all pauses the jump to this song made irrelevant, so they are
+		// never resent to clients subscribing from now on
+		ss.removeOldPausesLocked()
+
+		if err := ss.sender.SendMessage(ss.newestSong); err != nil {
+			logger.Warnf("failed to send new song info to all clients: %v", err)
+		}
 	}
 }
 
@@ -98,23 +118,45 @@ func (ss *serverState) createPauseToggleHandler() func(bool, uint64) {
 			Playing:           playing,
 			ToggleSampleIndex: sample,
 		}
-		go func(pause *comm.PauseInfo) {
-			ss.pausesMutex.Lock()
-			defer ss.pausesMutex.Unlock()
-			ss.pauses = append(ss.pauses, pause)
-			go ss.removeOldPauses()
-		}(pause)
-		ss.sender.SendMessage(pause)
+
+		ss.pausesMutex.Lock()
+		defer ss.pausesMutex.Unlock()
+
+		ss.insertPauseLocked(pause)
+		ss.removeOldPausesLocked()
+
+		if err := ss.sender.SendMessage(pause); err != nil {
+			logger.Warnf("failed to send pause info to all clients: %v", err)
+		}
 	}
 }
 
+// insertPauseLocked inserts pause into ss.pauses, keeping the pauses ordered by
+// their toggle sample index, even if pause toggles arrive out of order.
+// ss.pausesMutex must be held.
+func (ss *serverState) insertPauseLocked(pause *comm.PauseInfo) {
+	index := len(ss.pauses)
+	for 0 < index && pause.ToggleSampleIndex < ss.pauses[index-1].ToggleSampleIndex {
+		index--
+	}
+	ss.pauses = append(ss.pauses, nil)
+	copy(ss.pauses[index+1:], ss.pauses[index:])
+	ss.pauses[index] = pause
+}
+
 func (ss *serverState) removablePauses() int {
+	ss.pausesMutex.Lock()
+	defer ss.pausesMutex.Unlock()
+	return ss.removablePausesLocked()
+}
+
+// removablePausesLocked returns the number of pauses at the start of ss.pauses,
+// which no longer affect the current or any future playback.
+// ss.pausesMutex must be held.
+func (ss *serverState) removablePausesLocked() int {
 	if ss.newestSong == nil {
 		return 0
 	}
-
-	ss.pausesMutex.Lock()
-	defer ss.pausesMutex.Unlock()
 
 	passed := 0
 	for i, p := range ss.pauses {
@@ -129,16 +171,19 @@ func (ss *serverState) removablePauses() int {
 }
 
 func (ss *serverState) removeOldPauses() {
-	removable := ss.removablePauses()
-	if 0 < removable {
-		ss.pausesMutex.Lock()
-		defer ss.pausesMutex.Unlock()
+	ss.pausesMutex.Lock()
+	defer ss.pausesMutex.Unlock()
+	ss.removeOldPausesLocked()
+}
 
-		copy(ss.pauses, ss.pauses[removable:])
-		for i := len(ss.pauses) - removable; i < len(ss.pauses); i++ {
-			ss.pauses[i] = nil
-		}
-		ss.pauses = ss.pauses[:len(ss.pauses)-removable]
+// removeOldPausesLocked removes all pauses, which no longer affect the current
+// or any future playback. ss.pausesMutex must be held.
+func (ss *serverState) removeOldPausesLocked() {
+	removable := ss.removablePausesLocked()
+	if 0 < removable {
+		remaining := make([]*comm.PauseInfo, len(ss.pauses)-removable)
+		copy(remaining, ss.pauses[removable:])
+		ss.pauses = remaining
 	}
 }
 
