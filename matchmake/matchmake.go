@@ -1,15 +1,19 @@
 package matchmake
 
 import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"sort"
+	"strconv"
+	"syscall"
+	"time"
+
 	"github.com/tengen-io/server/db"
 	"github.com/tengen-io/server/models"
 	"github.com/tengen-io/server/pubsub"
 	"github.com/tengen-io/server/repository"
-	"log"
-	"os"
-	"sort"
-	"strconv"
-	"time"
 )
 
 type pool interface {
@@ -25,52 +29,60 @@ func (p DbPool) requests() ([]models.MatchmakingRequest, error) {
 	return p.repo.GetMatchmakingRequests()
 }
 
+// match pairs two queued requests atomically. A successful call does all of
+// the following in one database transaction:
+//
+//  1. claims both queue rows (conditional DELETE — the transaction fails if
+//     either row has already been consumed by another run, so no request can
+//     ever be paired twice),
+//  2. creates the game with both players,
+//  3. enqueues a "matched" notification for each player (pg_notify only
+//     fires when the transaction commits).
+//
+// If any step fails the transaction is rolled back: there is no game without
+// notifications, no notification without a game, and no half-deleted queue.
+// The queued records stay in place and become eligible for a later run.
 func (p DbPool) match(i models.MatchmakingRequest, j models.MatchmakingRequest) error {
 	log.Printf("matched: %+v, %+v", i, j)
 	users := []models.User{
-		{NodeFields: models.NodeFields{Id: i.User.Id}}, {NodeFields: models.NodeFields{Id: j.User.Id}},
+		{NodeFields: models.NodeFields{Id: i.User.Id}},
+		{NodeFields: models.NodeFields{Id: j.User.Id}},
 	}
 
-	err := p.repo.WithTx(func(r *repository.Repository) error {
+	return p.repo.WithTx(func(r *repository.Repository) error {
+		// Claim the queue rows first. These guarded deletes are the
+		// at-most-once gate: if either request is gone the tx aborts before
+		// any game or notification is created.
+		if err := r.DeleteMatchmakingRequestIfPresent(i); err != nil {
+			return err
+		}
+		if err := r.DeleteMatchmakingRequestIfPresent(j); err != nil {
+			return err
+		}
+
 		game, err := r.CreateGame(models.GameTypeStandard, 19, models.GameStateNegotiation, users)
 		if err != nil {
 			return err
 		}
 
-		err = r.DeleteMatchmakingRequest(i)
-		if err != nil {
+		if err := r.Publish(pubsub.TopicCategoryMatchmakeRequests, pubsub.Event{
+			Subject: i.User.Id,
+			Event:   "matched",
+			Payload: map[string]interface{}{"game": game.Id},
+		}); err != nil {
 			return err
 		}
 
-		err = r.DeleteMatchmakingRequest(j)
-		if err != nil {
-			return err
-		}
-
-		payload := map[string]interface{}{
-			"game": game.Id,
-		}
-		err = r.Publish(pubsub.TopicCategoryMatchmakeRequests, pubsub.Event{i.User.Id, "matched", payload})
-		if err != nil {
-			return err
-		}
-
-		payload = map[string]interface{}{
-			"game": game.Id,
-		}
-		err = r.Publish(pubsub.TopicCategoryMatchmakeRequests, pubsub.Event{j.User.Id, "matched", payload})
-		if err != nil {
+		if err := r.Publish(pubsub.TopicCategoryMatchmakeRequests, pubsub.Event{
+			Subject: j.User.Id,
+			Event:   "matched",
+			Payload: map[string]interface{}{"game": game.Id},
+		}); err != nil {
 			return err
 		}
 
 		return nil
 	})
-
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 type match struct {
@@ -90,8 +102,15 @@ func newMatchmaker(pool pool, tick time.Duration) *matchmaker {
 	}
 }
 
-func (m *matchmaker) run() {
-	for true {
+// run ticks the matchmaker until the context is cancelled. Each pairing is
+// attempted independently: a failure (for example a lost claim against a
+// concurrent matchmaker) is logged and the remaining pairs of the run are
+// still attempted; the losing records simply stay queued for the next run.
+func (m *matchmaker) run(ctx context.Context) {
+	ticker := time.NewTicker(m.tickInterval)
+	defer ticker.Stop()
+
+	for {
 		log.Println("starting matchmaking run...")
 		start := time.Now()
 		matches, err := m.tick()
@@ -99,18 +118,27 @@ func (m *matchmaker) run() {
 			log.Printf("error in matchmaking run: %s", err)
 		} else {
 			log.Printf("matchmaking done. matches: %d", len(matches))
+			for _, match := range matches {
+				if err := m.pool.match(match.i, match.j); err != nil {
+					log.Printf("could not match %s with %s: %s", match.i.Id, match.j.Id, err)
+				}
+			}
 		}
-		duration := time.Since(start)
-		log.Printf("elapsed: %dms", duration/time.Millisecond)
+		log.Printf("elapsed: %dms", time.Since(start)/time.Millisecond)
 
-		for _, match := range matches {
-			m.pool.match(match.i, match.j)
+		select {
+		case <-ctx.Done():
+			log.Println("matchmaker shutting down")
+			return
+		case <-ticker.C:
 		}
-
-		time.Sleep(m.tickInterval)
 	}
 }
 
+// tick computes the set of pairings for one run. Each request is considered
+// at most once: once paired it is marked removed and cannot be selected
+// again within this run, regardless of how many other requests it is
+// compatible with.
 func (m *matchmaker) tick() ([]match, error) {
 	requests, err := m.pool.requests()
 	if err != nil {
@@ -141,21 +169,24 @@ func (m *matchmaker) tick() ([]match, error) {
 		}
 
 		if len(pairs) > 0 {
-			sort.Slice(pairs, func(i, j int) bool {
-				di := abs(r1.Rank - pairs[i].Rank)
-				dj := abs(r1.Rank - pairs[j].Rank)
-				return di < dj
+			sort.Slice(pairs, func(a, b int) bool {
+				da := abs(r1.Rank - pairs[a].Rank)
+				db := abs(r1.Rank - pairs[b].Rank)
+				return da < db
 			})
 
+			chosen := pairs[0]
 			removed[i] = true
-			// TODO(eac): bring j along
+			// Mark the chosen request by its stable id rather than comparing
+			// whole structs, so duplicate-valued but distinct rows are handled
+			// correctly.
 			for j, r2 := range requests {
-				if r2 == pairs[0] {
+				if r2.Id == chosen.Id {
 					removed[j] = true
 				}
 			}
 
-			matches = append(matches, match{r1, pairs[0]})
+			matches = append(matches, match{r1, chosen})
 		}
 	}
 
@@ -164,21 +195,23 @@ func (m *matchmaker) tick() ([]match, error) {
 
 func Start() {
 	repo := makeRepo()
-	pool := DbPool{
-		repo,
-	}
+	pool := DbPool{repo: repo}
 
 	log.Printf("starting matchmaker")
 	tickTimeStr := os.Getenv("TENGEN_MATCHMAKE_TICK_TIME_MS")
 	tickTimeMs, err := strconv.Atoi(tickTimeStr)
-	tickTime := time.Duration(tickTimeMs) * time.Millisecond
-
 	if err != nil {
 		log.Fatalf("Could not parse TENGEN_MATCHMAKE_TICK_TIME_MS")
 	}
+	tickTime := time.Duration(tickTimeMs) * time.Millisecond
+
+	// Stop the run loop on interrupt/termination so the process exits instead
+	// of leaking the ticker and any in-flight matchmaking goroutine.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	matchmaker := newMatchmaker(pool, tickTime)
-	matchmaker.run()
+	matchmaker.run(ctx)
 }
 
 func abs(n int) int {
@@ -202,12 +235,14 @@ func makeRepo() *repository.Repository {
 		Password: os.Getenv("TENGEN_DB_PASSWORD"),
 	}
 
-	db, err := db.NewPostgresDb(config)
-	ps := pubsub.NewDbPubSub(config.Url())
-
+	conn, err := db.NewPostgresDb(config)
 	if err != nil {
 		log.Fatal("Unable to connect to DB.", err)
 	}
 
-	return repository.NewRepository(db, ps)
+	// The matchmaker only publishes notifications (pg_notify inside the match
+	// transaction); it never subscribes, so the pubsub listener is not started.
+	ps := pubsub.NewDbPubSub(config.Url())
+
+	return repository.NewRepository(conn, ps)
 }

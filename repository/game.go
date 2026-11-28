@@ -37,24 +37,16 @@ func (r *Repository) CreateGame(gameType models.GameType, boardSize int, gameSta
 	if err != nil {
 		return nil, err
 	}
+	defer insertStmt.Close()
 
 	for _, user := range users {
-		_, err = insertStmt.Exec(rv.Id, user.Id, models.GameUserEdgeTypePlayer, ts, ts)
-		if err != nil {
+		if _, err = insertStmt.Exec(rv.Id, user.Id, models.GameUserEdgeTypePlayer, ts, ts); err != nil {
 			return nil, err
 		}
 	}
 
-	/*	payload := pubsub.Event{
-			Event: "create",
-			Payload: &rv,
-		}
-
-		r.pubsub.Publish(payload, "game", "game_"+rv.State.String()) */
-
 	if r.tx == nil {
-		err = tx.Commit()
-		if err != nil {
+		if err = tx.Commit(); err != nil {
 			return nil, err
 		}
 	}

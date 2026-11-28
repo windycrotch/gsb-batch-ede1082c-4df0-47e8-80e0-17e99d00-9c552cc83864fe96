@@ -136,36 +136,66 @@ func (r *queryResolver) MatchmakingRequests(ctx context.Context) ([]models.Match
 
 type subscriptionResolver struct{ *Resolver }
 
+// MatchmakingRequestCompletions streams "you have been matched" events to the
+// authenticated player.
+//
+// Lifecycle guarantees:
+//   - The underlying pubsub subscription is closed when the request context
+//     is cancelled (websocket disconnect) or when the player re-subscribes
+//     (the pubsub broker retires the previous subscription for this topic),
+//     so no listener or forwarding goroutine is leaked.
+//   - The returned channel is always closed on exit, and every send is
+//     selected against ctx.Done(), so nothing is ever written after close.
 func (r *subscriptionResolver) MatchmakingRequestCompletions(ctx context.Context) (<-chan *models.MatchmakingRequestCompletionPayload, error) {
 	id, err := r.auth.authForContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	rv := make(chan *models.MatchmakingRequestCompletionPayload, 5)
-	c := r.repo.Subscribe(pubsub.MkTopic(pubsub.TopicCategoryMatchmakeRequests, id.User.Id))
+	out := make(chan *models.MatchmakingRequestCompletionPayload, 5)
+	sub := r.repo.Subscribe(pubsub.MkTopic(pubsub.TopicCategoryMatchmakeRequests, id.User.Id))
 
 	go func() {
-		for event := range c {
-			gameId, ok := event.Payload["game"].(string)
-			if !ok {
-				// TODO: log
+		defer close(out)
+		// Release the broker-side subscription (emitter listener + forwarding
+		// goroutine) no matter how this loop ends.
+		defer sub.Close()
+
+		for {
+			select {
+			case <-ctx.Done():
 				return
-			}
-			game, err := r.repo.GetGameById(gameId)
+			case event, ok := <-sub.Events:
+				if !ok {
+					// Subscription was replaced by a newer one or the broker
+					// shut down; stop cleanly.
+					return
+				}
 
-			if err != nil {
-				// TODO: log
-				return
-			}
+				gameId, ok := event.Payload["game"].(string)
+				if !ok {
+					log.Printf("subscription: matched event missing game id: %+v", event)
+					continue
+				}
 
-			payload := &models.MatchmakingRequestCompletionPayload{
-				Game: *game,
-			}
+				game, err := r.repo.GetGameById(gameId)
+				if err != nil {
+					log.Printf("subscription: could not load game %s: %s", gameId, err)
+					continue
+				}
 
-			rv <- payload
+				payload := &models.MatchmakingRequestCompletionPayload{
+					Game: *game,
+				}
+
+				select {
+				case out <- payload:
+				case <-ctx.Done():
+					return
+				}
+			}
 		}
 	}()
 
-	return rv, nil
+	return out, nil
 }

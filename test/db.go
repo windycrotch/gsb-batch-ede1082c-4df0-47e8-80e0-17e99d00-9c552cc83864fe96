@@ -32,6 +32,34 @@ func PubSub() *pubsub.DbPubSub {
 	return ps
 }
 
+// NewIsolatedPubSub builds a fresh DbPubSub against the test database.
+//
+// The package-level PubSub() instance is shared across the whole test binary
+// and must stay open, so tests that exercise Close() use this isolated
+// instance instead. Failing the test here means a setup problem rather than
+// the behaviour under test.
+func NewIsolatedPubSub(t *testing.T) *pubsub.DbPubSub {
+	t.Helper()
+
+	port, err := strconv.Atoi(os.Getenv("TENGEN_DB_PORT"))
+	if err != nil {
+		t.Fatalf("could not parse TENGEN_DB_PORT: %s", err)
+	}
+	config := db.PostgresDBConfig{
+		Host:     os.Getenv("TENGEN_DB_HOST"),
+		Port:     port,
+		User:     os.Getenv("TENGEN_DB_USER"),
+		Database: os.Getenv("TENGEN_DB_DATABASE") + "_pubsub",
+		Password: os.Getenv("TENGEN_DB_PASSWORD"),
+	}
+
+	isolated := pubsub.NewDbPubSub(config.Url())
+	if err := isolated.Start(); err != nil {
+		t.Fatalf("could not start isolated pubsub: %s", err)
+	}
+	return isolated
+}
+
 func TestMain(m *testing.M, suite string) {
 	godotenv.Load("../.env.test")
 
@@ -84,6 +112,9 @@ func initializeTestDB(name string) *sqlx.DB {
 	dbHandle = rv
 
 	ps = pubsub.NewDbPubSub(config.Url())
+	if err := ps.Start(); err != nil {
+		log.Fatalf("unable to start pubsub listener: %s", err)
+	}
 	return rv
 }
 

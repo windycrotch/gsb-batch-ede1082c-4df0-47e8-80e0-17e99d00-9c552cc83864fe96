@@ -37,7 +37,7 @@ func (a *auth) signJWT(identity models.Identity) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.StandardClaims{
 		Id:        identity.Id,
 		NotBefore: time.Now().Unix(),
-		ExpiresAt: time.Now().Add(a.jwtLifetime * time.Second).Unix(),
+		ExpiresAt: time.Now().Add(a.jwtLifetime).Unix(),
 		Issuer:    "tengen.io",
 	})
 

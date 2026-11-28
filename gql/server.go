@@ -1,6 +1,7 @@
 package gql
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"github.com/99designs/gqlgen/graphql"
@@ -12,7 +13,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -27,10 +30,12 @@ type serverConfig struct {
 }
 
 type server struct {
-	auth auth
+	auth             auth
 	config           *serverConfig
 	executableSchema graphql.ExecutableSchema
 	repo             *repository.Repository
+	pubsub           *pubsub.DbPubSub
+	httpServer       *http.Server
 }
 
 func (s *server) Start() {
@@ -52,8 +57,30 @@ func (s *server) Start() {
 	mux.Handle("/login", s.LoginHandler())
 
 	h := enableCorsMiddleware(mux)
-	log.Printf("Listening on http://%s:%d", s.config.Host, s.config.Port)
-	log.Fatal(http.ListenAndServe(fmt.Sprintf("%s:%d", s.config.Host, s.config.Port), h))
+	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
+	s.httpServer = &http.Server{Addr: addr, Handler: h}
+
+	log.Printf("Listening on http://%s", addr)
+	if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+// Shutdown gracefully stops the HTTP server and the pubsub broker. Closing
+// the broker terminates the Postgres listener and every subscription
+// forwarding goroutine (closing subscriber channels), so none leak past
+// process shutdown.
+func (s *server) Shutdown(ctx context.Context) error {
+	var httpErr error
+	if s.httpServer != nil {
+		httpErr = s.httpServer.Shutdown(ctx)
+	}
+	if s.pubsub != nil {
+		if err := s.pubsub.Close(); err != nil && httpErr == nil {
+			httpErr = err
+		}
+	}
+	return httpErr
 }
 
 func enableCorsMiddleware(next http.Handler) http.Handler {
@@ -85,16 +112,17 @@ func makeAuth(repo repository.Repository) auth {
 	}
 }
 
-func newServer(config *serverConfig, schema graphql.ExecutableSchema, auth auth, repo *repository.Repository) *server {
+func newServer(config *serverConfig, schema graphql.ExecutableSchema, auth auth, repo *repository.Repository, ps *pubsub.DbPubSub) *server {
 	return &server{
-		config: config,
+		config:           config,
 		executableSchema: schema,
-		repo: repo,
-		auth: auth,
+		repo:             repo,
+		auth:             auth,
+		pubsub:           ps,
 	}
 }
 
-func makeRepo() *repository.Repository {
+func makeRepo() (*repository.Repository, *pubsub.DbPubSub) {
 	port, err := strconv.Atoi(os.Getenv("TENGEN_DB_PORT"))
 	if err != nil {
 		log.Fatal("Cold not parse TENGEN_DB_PORT")
@@ -108,15 +136,17 @@ func makeRepo() *repository.Repository {
 		Password: os.Getenv("TENGEN_DB_PASSWORD"),
 	}
 
-	db, err := db.NewPostgresDb(config)
+	conn, err := db.NewPostgresDb(config)
 	if err != nil {
 		log.Fatal("Unable to connect to DB.", err)
 	}
 
 	ps := pubsub.NewDbPubSub(config.Url())
-	ps.Start()
+	if err := ps.Start(); err != nil {
+		log.Fatalf("Unable to start pubsub: %s", err)
+	}
 
-	return repository.NewRepository(db, ps)
+	return repository.NewRepository(conn, ps), ps
 }
 
 
@@ -152,7 +182,7 @@ func getSigningKey() []byte {
 	return decoded
 }
 
-func makeServer(schema graphql.ExecutableSchema, auth auth, repo *repository.Repository) *server {
+func makeServer(schema graphql.ExecutableSchema, auth auth, repo *repository.Repository, ps *pubsub.DbPubSub) *server {
 	config := newServerConfig()
 	tengenPort := os.Getenv("TENGEN_PORT")
 	port, err := strconv.Atoi(tengenPort)
@@ -166,14 +196,29 @@ func makeServer(schema graphql.ExecutableSchema, auth auth, repo *repository.Rep
 		GraphiQLEnabled: config.Environment == "development",
 	}
 
-	return newServer(serverConfig, schema, auth, repo)
+	return newServer(serverConfig, schema, auth, repo, ps)
 }
 
 func Serve() {
-	repo := makeRepo()
+	repo, ps := makeRepo()
 	auth := makeAuth(*repo)
 
 	schema := makeSchema(repo, auth)
-	s := makeServer(schema, auth, repo)
+	s := makeServer(schema, auth, repo, ps)
+
+	// On interrupt/termination, shut the HTTP server and pubsub broker down
+	// in an orderly way so every listener and subscription goroutine exits.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-signals
+		log.Printf("received signal %s, shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			log.Printf("error during shutdown: %s", err)
+		}
+	}()
+
 	s.Start()
 }
