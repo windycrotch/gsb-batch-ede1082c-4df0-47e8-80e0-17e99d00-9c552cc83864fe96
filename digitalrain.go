@@ -20,10 +20,65 @@ var highGlyphCanvases []*GlyphCanvas
 var backgrounds []string
 var index = 1
 
+var rain1, rain2 *DigitalRain
+
+// layoutSnapshot is a single, shared measurement of the viewport. Both rain
+// layers are laid out from the same snapshot so that, for any sequence of
+// resizes, every drop, glyph and the link text drawn in the same frame all
+// use identical dimensions -- never half old, half new.
+type layoutSnapshot struct {
+	width  float64 // canvas width in device pixels
+	height float64 // canvas height in device pixels
+	ratio  float64 // devicePixelRatio at measure time
+}
+
+// measureSnapshot reads the viewport exactly once.
+func measureSnapshot() layoutSnapshot {
+	ratio := js.Global.Get("devicePixelRatio").Float()
+	body := js.Global.Get("document").Get("body")
+	return layoutSnapshot{
+		width:  body.Get("offsetWidth").Float() * ratio,
+		height: body.Get("offsetHeight").Float() * ratio,
+		ratio:  ratio,
+	}
+}
+
+// layoutAll measures the viewport once and applies the resulting snapshot to
+// both rain layers back to back, so the two layers can never observe the
+// viewport at different moments.
+func layoutAll() {
+	snap := measureSnapshot()
+	if rain1 != nil {
+		rain1.layout(snap)
+	}
+	if rain2 != nil {
+		rain2.layout(snap)
+	}
+}
+
+// switchPalette advances to the next color scheme and applies it to both
+// rain layers and the page background synchronously, so everything changes
+// color in the same frame. Click handlers run synchronously, so rapid
+// consecutive clicks simply advance the index monotonically -- the final
+// palette always matches the last click and can never be overwritten back
+// to an older one.
+func switchPalette() {
+	index++
+	low := lowGlyphCanvases[index%2]
+	high := highGlyphCanvases[index%2]
+	if rain1 != nil {
+		rain1.setPalette(low, high)
+	}
+	if rain2 != nil {
+		rain2.setPalette(low, high)
+	}
+	js.Global.Get("document").Get("body").Get("style").Set("background", backgrounds[index%2])
+}
+
 func main() {
 	sheet := js.Global.Get("document").Call("createElement", "style")
 	sheet.Set("innerHTML",
-		`html, body { 
+		`html, body {
 			padding:0; margin:0; border:0; width:100%; height:100%; overflow:hidden;
 		}
 		html{
@@ -35,7 +90,8 @@ func main() {
 		lowGlyphCanvases = []*GlyphCanvas{NewGlyphCanvas("#6ba5b8"), NewGlyphCanvas("#3b806d")}
 		highGlyphCanvases = []*GlyphCanvas{NewGlyphCanvas("#5b95a8"), NewGlyphCanvas("#5b9b9b")}
 		backgrounds = []string{"#dcedfe", "#000000"}
-		rain1, err := NewDigitalRain(js.Global.Get("document").Get("body"), level2Cols, 2, 8, 0.25)
+		var err error
+		rain1, err = NewDigitalRain(js.Global.Get("document").Get("body"), level2Cols, 2, 8, 0.25)
 		if err != nil {
 			println(err.Error())
 			return
@@ -48,27 +104,18 @@ func main() {
 		cover.Get("style").Set("position", "absolute")
 		js.Global.Get("document").Get("body").Call("appendChild", cover)
 
-		js.Global.Call("addEventListener", "resize", func() {
-			rain1.layout()
-		})
-		rain2, err := NewDigitalRain(js.Global.Get("document").Get("body"), level1Cols, 2, 12, 1.0)
+		rain2, err = NewDigitalRain(js.Global.Get("document").Get("body"), level1Cols, 2, 12, 1.0)
 		if err != nil {
 			println(err.Error())
 			return
 		}
 		js.Global.Call("addEventListener", "resize", func() {
-			rain2.layout()
+			layoutAll()
 		})
-		rain2.Clicked = func() {
-			return
-			index++
-			rain1.lowGlyphCanvas = lowGlyphCanvases[index%2]
-			rain1.highGlyphCanvas = highGlyphCanvases[index%2]
-			rain2.lowGlyphCanvas = lowGlyphCanvases[index%2]
-			rain2.highGlyphCanvas = highGlyphCanvases[index%2]
+		rain2.Clicked = switchPalette
 
-			js.Global.Get("document").Get("body").Get("style").Set("background", backgrounds[index%2])
-		}
+		// initial layout: one shared snapshot for both layers
+		layoutAll()
 	})
 }
 
@@ -91,6 +138,8 @@ type DigitalRain struct {
 	ctx             *js.Object
 	width, height   float64
 	ratio           float64
+	cellSize        float64 // width of one column, from the last layout snapshot
+	rows            int     // max visible rows, from the last layout snapshot
 	timestamp       Duration
 	lowGlyphCanvas  *GlyphCanvas
 	highGlyphCanvas *GlyphCanvas
@@ -125,7 +174,6 @@ func (r *DigitalRain) start() error {
 	if raf == "" {
 		panic("requestAnimationFrame is not available")
 	}
-	defer r.layout()
 	var f func(*js.Object)
 	f = func(timestampJS *js.Object) {
 		js.Global.Call(raf, f)
@@ -135,25 +183,47 @@ func (r *DigitalRain) start() error {
 	return nil
 }
 
-func (r *DigitalRain) layout() {
-	ratio := js.Global.Get("devicePixelRatio").Float()
-	width := r.parent.Get("offsetWidth").Float() * ratio
-	height := r.parent.Get("offsetHeight").Float() * ratio
-	if r.canvas != nil && r.width == width && r.height == height && r.ratio == ratio {
+// layout applies a shared size snapshot to this layer. The canvas element is
+// created once and reused across resizes, so the page always contains exactly
+// one canvas per layer and a resize never produces a duplicate canvas or a
+// blank frame.
+func (r *DigitalRain) layout(snap layoutSnapshot) {
+	if r.canvas != nil && r.width == snap.width && r.height == snap.height && r.ratio == snap.ratio {
 		return
 	}
-	r.width, r.height, r.ratio = width, height, ratio
-	if r.canvas != nil {
-		r.parent.Call("removeChild", r.canvas)
+	r.width, r.height, r.ratio = snap.width, snap.height, snap.ratio
+	r.cellSize = r.width / float64(r.screenCols)
+	r.rows = int((r.height / r.cellSize) + 2)
+	if r.canvas == nil {
+		r.canvas = js.Global.Get("document").Call("createElement", "canvas")
+		r.ctx = r.canvas.Call("getContext", "2d")
+		r.canvas.Get("style").Set("position", "absolute")
+		r.parent.Call("appendChild", r.canvas)
+
+		r.canvas.Call("addEventListener", "click", func(ev *js.Object) {
+			if r.overLink(ev.Get("x").Int(), ev.Get("y").Int()) {
+				js.Global.Set("location", githubLink)
+			} else {
+				if r.Clicked != nil {
+					r.Clicked()
+				}
+			}
+		})
+
+		r.canvas.Call("addEventListener", "mousemove", func(ev *js.Object) {
+			if r.overLink(ev.Get("x").Int(), ev.Get("y").Int()) {
+				r.canvas.Get("style").Set("cursor", "pointer")
+				r.linkover = true
+			} else {
+				r.canvas.Get("style").Set("cursor", "default")
+				r.linkover = false
+			}
+		})
 	}
-	r.canvas = js.Global.Get("document").Call("createElement", "canvas")
-	r.ctx = r.canvas.Call("getContext", "2d")
 	r.canvas.Set("width", r.width)
 	r.canvas.Set("height", r.height)
 	r.canvas.Get("style").Set("width", ftoa(r.width/r.ratio)+"px")
 	r.canvas.Get("style").Set("height", ftoa(r.height/r.ratio)+"px")
-	r.canvas.Get("style").Set("position", "absolute")
-	r.parent.Call("appendChild", r.canvas)
 	if r.highGlyphCanvas == nil {
 		r.highGlyphCanvas = highGlyphCanvases[index%2]
 	}
@@ -161,27 +231,36 @@ func (r *DigitalRain) layout() {
 		r.lowGlyphCanvas = lowGlyphCanvases[index%2]
 	}
 
-	r.canvas.Call("addEventListener", "click", func(ev *js.Object) {
-		if r.overLink(ev.Get("x").Int(), ev.Get("y").Int()) {
-			js.Global.Set("location", githubLink)
+	// Keep the drops that are still falling: they retain their column and
+	// fall progress across the resize. Only drops that lie entirely beyond
+	// the new row range are recycled.
+	r.recycleDrops()
 
-		} else {
-			if r.Clicked != nil {
-				r.Clicked()
-			}
+	// Redraw immediately from the new snapshot so the resized canvas never
+	// shows a blank or stretched frame.
+	r.loop(r.timestamp)
+}
+
+// recycleDrops drops only the water drops that have fallen completely
+// outside the current row range; every other drop keeps its column and row.
+func (r *DigitalRain) recycleDrops() {
+	var drops []*waterDrop
+	for _, drop := range r.drops {
+		if int(drop.row)-len(drop.glyphs) > r.rows {
+			continue
 		}
-	})
+		drops = append(drops, drop)
+	}
+	r.drops = drops
+}
 
-	r.canvas.Call("addEventListener", "mousemove", func(ev *js.Object) {
-		if r.overLink(ev.Get("x").Int(), ev.Get("y").Int()) {
-			r.canvas.Get("style").Set("cursor", "pointer")
-			r.linkover = true
-		} else {
-			r.canvas.Get("style").Set("cursor", "default")
-			r.linkover = false
-		}
-	})
-
+// setPalette swaps both glyph canvases to the new color scheme and redraws
+// immediately. Glyph caches live on the per-color GlyphCanvas objects, so
+// after the swap every drawn glyph comes from the new palette and no stale
+// old-color glyph cache is used.
+func (r *DigitalRain) setPalette(low, high *GlyphCanvas) {
+	r.lowGlyphCanvas = low
+	r.highGlyphCanvas = high
 	r.loop(r.timestamp)
 }
 
@@ -227,15 +306,12 @@ func (r *DigitalRain) dropRandomWaterDrop(timestamp Duration) {
 	}
 	speed := float64(randi()%(r.maxSpeed-r.minSpeed) + r.minSpeed)
 	length := randi()%30 + 10
-	start := float64((randi() % r.maxRows()) - r.maxRows()/2)
+	start := float64((randi() % r.rows) - r.rows/2)
 	r.dropWaterAtCol(col, speed, length, start, timestamp)
 }
-func (r *DigitalRain) maxRows() int {
-	cellSize := r.width / float64(r.screenCols)
-	return int((r.height / cellSize) + 2)
-}
+
 func (r *DigitalRain) drawGlyphAt(nidx int, col int, row float64, brightness float64, head bool) {
-	if col < 0 || col > r.screenCols || row < -1 || row > float64(r.maxRows()) {
+	if col < 0 || col > r.screenCols || row < -1 || row > float64(r.rows) {
 		return
 	}
 	r.drawGlyphElAt(r.lowGlyphCanvas, nidx, col, row, brightness)
@@ -250,7 +326,7 @@ func (r *DigitalRain) drawGlyphElAt(glyphCanvas *GlyphCanvas, nidx int, col int,
 	if brightness > 1 {
 		brightness = 1
 	}
-	cellSize := r.width / float64(r.screenCols)
+	cellSize := r.cellSize
 	gy := int(nidx/glyphsCols) * glyphCellSize
 	gx := int(nidx%glyphsCols) * glyphCellSize
 	cx := cellSize*float64(col) + cellSize/2 - (cellSize*1.5)/2
@@ -301,6 +377,10 @@ func (r *DigitalRain) drawTitles() {
 }
 
 func (r *DigitalRain) loop(timestamp Duration) {
+	if r.canvas == nil || r.rows <= 0 {
+		// not laid out yet; wait for the first layout
+		return
+	}
 	if timestamp == 0 || r.timestamp == 0 {
 		r.timestamp = timestamp
 		return
@@ -330,7 +410,7 @@ func (r *DigitalRain) loop(timestamp Duration) {
 		drop.row += float64(elapsed) / float64(Second) * drop.speed
 		gl := len(drop.glyphs)
 
-		if int(drop.row)-gl > r.maxRows() {
+		if int(drop.row)-gl > r.rows {
 			continue
 		}
 		drops = append(drops, drop)
