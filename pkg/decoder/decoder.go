@@ -25,9 +25,11 @@ const maxFrameSizeInMbs = 139264
 type Decoder struct {
 	spsMap      map[uint32]*avc.SPS
 	ppsMap      map[uint32]*avc.PPS
-	refFrame    *frame.Frame // most recently decoded reference frame (for P-slice)
-	TraceMBCMP  bool         // emit MBCMP lines for FFmpeg comparison
-	SkipDeblock bool         // skip deblocking filter for debugging
+	spsGen      map[uint32]uint64 // incremented every time an SPS with that ID is (re)defined
+	ppsGen      map[uint32]uint64 // incremented every time a PPS with that ID is (re)defined
+	refFrame    *frame.Frame      // most recently decoded reference frame (for P-slice)
+	TraceMBCMP  bool              // emit MBCMP lines for FFmpeg comparison
+	SkipDeblock bool              // skip deblocking filter for debugging
 }
 
 // ScalingMatrices holds effective scaling lists in raster order for dequantization.
@@ -177,6 +179,8 @@ func New() *Decoder {
 	return &Decoder{
 		spsMap: make(map[uint32]*avc.SPS),
 		ppsMap: make(map[uint32]*avc.PPS),
+		spsGen: make(map[uint32]uint64),
+		ppsGen: make(map[uint32]uint64),
 	}
 }
 
@@ -230,13 +234,27 @@ func (d *Decoder) decodeFrames(nalus [][]byte, includeNonIDR bool, maxFrames int
 			if err != nil {
 				return frames, fmt.Errorf("parse SPS: %w", err)
 			}
+			if pic != nil && pic.usesSPS(sps.ParameterID) {
+				err := fmt.Errorf("SPS %d changed while its picture was incomplete: %w",
+					sps.ParameterID, pic.incompleteError())
+				pic = nil
+				return frames, fmt.Errorf("IDR frame %d: %w", len(frames), err)
+			}
 			d.spsMap[sps.ParameterID] = sps
+			d.spsGen[sps.ParameterID]++
 		case avc.NALU_PPS:
 			pps, err := avc.ParsePPSNALUnit(nalu, d.spsMap)
 			if err != nil {
 				return frames, fmt.Errorf("parse PPS: %w", err)
 			}
+			if pic != nil && pic.usesPPS(pps.PicParameterSetID) {
+				err := fmt.Errorf("PPS %d changed while its picture was incomplete: %w",
+					pps.PicParameterSetID, pic.incompleteError())
+				pic = nil
+				return frames, fmt.Errorf("IDR frame %d: %w", len(frames), err)
+			}
 			d.ppsMap[pps.PicParameterSetID] = pps
+			d.ppsGen[pps.PicParameterSetID]++
 		case avc.NALU_IDR:
 			sh, err := avc.ParseSliceHeader(nalu, d.spsMap, d.ppsMap)
 			if err != nil {
@@ -253,8 +271,21 @@ func (d *Decoder) decodeFrames(nalus [][]byte, includeNonIDR bool, maxFrames int
 				if err != nil {
 					return frames, fmt.Errorf("IDR frame %d: %w", len(frames), err)
 				}
+			} else if changed := pic.paramSetChanged(d, sh); changed != "" {
+				// The slice belongs to the current picture, but the SPS or PPS
+				// it names has been redefined since the picture started. Slices
+				// of one picture must share one set of parameters, so the
+				// picture built under the old ones cannot be completed.
+				err := fmt.Errorf("%s while its picture was incomplete: %w",
+					changed, pic.incompleteError())
+				pic = nil
+				return frames, fmt.Errorf("IDR frame %d: %w", len(frames), err)
 			}
 			if err := pic.decodeSlice(nalu, sh); err != nil {
+				if pic != nil && pic.sc.DecodedMBs() < pic.sc.TotalMBs {
+					err = fmt.Errorf("%w: %w", err, pic.incompleteError())
+				}
+				pic = nil
 				return frames, fmt.Errorf("IDR frame %d: %w", len(frames), err)
 			}
 			if pic.sc.DecodedMBs() < pic.sc.TotalMBs {
@@ -452,10 +483,12 @@ func (d *Decoder) decodePSkip(nalu []byte) (*frame.Frame, error) {
 // PPS of the picture's first slice; the picture is reconstructed once its
 // slices cover all its macroblocks.
 type idrPicture struct {
-	first *avc.SliceHeader // header of the picture's first slice
-	sps   *avc.SPS
-	pps   *avc.PPS
-	sc    *slice.SliceContext
+	first  *avc.SliceHeader // header of the picture's first slice
+	sps    *avc.SPS
+	pps    *avc.PPS
+	sc     *slice.SliceContext
+	spsGen uint64 // SPS generation the picture was started with
+	ppsGen uint64 // PPS generation the picture was started with
 }
 
 // newIDRPicture starts the IDR picture whose first slice has header sh.
@@ -495,16 +528,54 @@ func (d *Decoder) newIDRPicture(sh *avc.SliceHeader) (*idrPicture, error) {
 	sc := slice.NewSliceContext(mbWidth, mbHeight, !pps.EntropyCodingModeFlag,
 		pps.Transform8x8ModeFlag, chromaArrayType, bitDepthY, bitDepthC,
 		int(pps.ChromaQpIndexOffset), d.TraceMBCMP)
-	return &idrPicture{first: sh, sps: sps, pps: pps, sc: sc}, nil
+	return &idrPicture{
+		first:  sh,
+		sps:    sps,
+		pps:    pps,
+		sc:     sc,
+		spsGen: d.spsGen[sps.ParameterID],
+		ppsGen: d.ppsGen[pps.PicParameterSetID],
+	}, nil
+}
+
+// usesSPS reports whether the picture is being decoded with SPS id.
+func (p *idrPicture) usesSPS(id uint32) bool {
+	return p.sps.ParameterID == id
+}
+
+// usesPPS reports whether the picture is being decoded with PPS id.
+func (p *idrPicture) usesPPS(id uint32) bool {
+	return p.pps.PicParameterSetID == id
+}
+
+// paramSetChanged reports a description of which parameter set of the picture
+// has been redefined since its first slice was decoded, or "" when the slice
+// header sh still names the same generations the picture was started with.
+func (p *idrPicture) paramSetChanged(d *Decoder, sh *avc.SliceHeader) string {
+	pps := d.ppsMap[sh.PicParamID]
+	if pps == nil {
+		return ""
+	}
+	sps := d.spsMap[pps.SeqParameterSetID]
+	if sps == nil {
+		return ""
+	}
+	if sh.PicParamID != p.pps.PicParameterSetID || d.ppsGen[pps.PicParameterSetID] != p.ppsGen {
+		return fmt.Sprintf("PPS %d redefined", pps.PicParameterSetID)
+	}
+	if pps.SeqParameterSetID != p.sps.ParameterID || d.spsGen[sps.ParameterID] != p.spsGen {
+		return fmt.Sprintf("SPS %d redefined", sps.ParameterID)
+	}
+	return ""
 }
 
 // startsNewPicture reports whether the slice with header sh starts a new
 // picture rather than continuing the IDR picture whose first slice has header
-// first (clause 7.4.1.2.4). As in FFmpeg, a slice that starts at macroblock 0
-// always starts a new picture.
+// first (clause 7.4.1.2.4). The slices of one picture may arrive in any
+// order, so a slice with first_mb_in_slice 0 that still matches the picture's
+// other header values is a late first slice, not a new picture.
 func startsNewPicture(first, sh *avc.SliceHeader) bool {
-	return sh.FirstMBInSlice == 0 ||
-		sh.FrameNum != first.FrameNum ||
+	return sh.FrameNum != first.FrameNum ||
 		sh.PicParamID != first.PicParamID ||
 		sh.FieldPicFlag != first.FieldPicFlag ||
 		sh.BottomFieldFlag != first.BottomFieldFlag ||
@@ -515,9 +586,14 @@ func startsNewPicture(first, sh *avc.SliceHeader) bool {
 }
 
 // incompleteError reports the macroblocks that no slice of the picture covers.
+// A macroblock whose slice data fails mid-parse is still counted as covered:
+// beginMB assigned it before the entropy decoder ran out of data, and its
+// slice demonstrably reached that position.
 func (p *idrPicture) incompleteError() error {
-	return fmt.Errorf("picture incomplete: its slices cover %d of %d macroblocks",
-		p.sc.DecodedMBs(), p.sc.TotalMBs)
+	covered := p.sc.DecodedMBs()
+	missing := p.sc.TotalMBs - covered
+	return fmt.Errorf("picture incomplete: its slices cover %d of %d macroblocks (%d missing)",
+		covered, p.sc.TotalMBs, missing)
 }
 
 // decodeSlice parses the macroblocks of the slice nalu with header sh.

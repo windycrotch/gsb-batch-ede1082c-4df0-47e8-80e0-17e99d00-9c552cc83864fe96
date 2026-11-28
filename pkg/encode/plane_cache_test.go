@@ -46,7 +46,7 @@ func TestPlaneCacheMatchesFreshAnalysis(t *testing.T) {
 			encoder := FrameEncoder{QP: 26}
 			var cache planeMBCache
 			for range 3 {
-				cache.analyze(&encoder, 1, 1, values[0], values[1], values[2],
+				cache.analyze(&encoder, 1, 1, true, true, values[0], values[1], values[2],
 					planes[0], 32, planes[1], planes[2], 16)
 			}
 			if cache.hits != 1 {
@@ -60,10 +60,10 @@ func TestPlaneCacheMatchesFreshAnalysis(t *testing.T) {
 			if tt.source >= 0 {
 				values[tt.source][0] = 16
 			}
-			got := *cache.analyze(&encoder, tt.mbX, tt.mbY, values[0], values[1], values[2],
+			got := *cache.analyze(&encoder, tt.mbX, tt.mbY, tt.mbX > 0, tt.mbY > 0, values[0], values[1], values[2],
 				planes[0], 32, planes[1], planes[2], 16)
 			var want planeMBAnalysis
-			encoder.analyzeMBPlane(&want, tt.mbX, tt.mbY, values[0], values[1], values[2],
+			encoder.analyzeMBPlane(&want, tt.mbX, tt.mbY, tt.mbX > 0, tt.mbY > 0, values[0], values[1], values[2],
 				planes[0], 32, planes[1], planes[2], 16)
 			// Then cache lookup and fresh analysis produce identical reconstruction and coefficients.
 			if got != want {
@@ -88,7 +88,7 @@ func TestCABACPlaneCacheHit(t *testing.T) {
 
 	for mbX := range mbWidth {
 		if err := encoder.encodeMBCABACPlane(cabacEncoder, ctx[:], mbStates,
-			mbX, mbX, 0, values, values, values, mbWidth, 1,
+			mbX, mbX, 0, 0, []int{0}, values, values, values, mbWidth, 1,
 			reconY, strideY, reconCb, reconCr, strideC, &cache); err != nil {
 			t.Fatalf("encode MB %d: %v", mbX, err)
 		}
@@ -105,10 +105,10 @@ func TestPlaneCacheZeroInput(t *testing.T) {
 	var cache planeMBCache
 	luma, cb, cr := make([]uint8, 16*16), make([]uint8, 8*8), make([]uint8, 8*8)
 	// When the first macroblock is analyzed.
-	got := *cache.analyze(&encoder, 0, 0, [4]uint8{}, [4]uint8{}, [4]uint8{},
+	got := *cache.analyze(&encoder, 0, 0, false, false, [4]uint8{}, [4]uint8{}, [4]uint8{},
 		luma, 16, cb, cr, 8)
 	var want planeMBAnalysis
-	encoder.analyzeMBPlane(&want, 0, 0, [4]uint8{}, [4]uint8{}, [4]uint8{},
+	encoder.analyzeMBPlane(&want, 0, 0, false, false, [4]uint8{}, [4]uint8{}, [4]uint8{},
 		luma, 16, cb, cr, 8)
 	// Then an uninitialized entry is not mistaken for a cached result.
 	if got != want {
@@ -126,7 +126,7 @@ func TestPlaneCacheClearsCoefficients(t *testing.T) {
 	}
 	luma[15*32+16] = 96
 	values := [4]uint8{128, 128, 128, 128}
-	first := *cache.analyze(&encoder, 1, 1, values, values, values, luma, 32, cb, cr, 16)
+	first := *cache.analyze(&encoder, 1, 1, true, true, values, values, values, luma, 32, cb, cr, 16)
 	if first.lumaCBP == 0 || first.chromaCBP == 0 {
 		t.Fatal("fixture did not produce both nonzero luma AC and chroma coefficients")
 	}
@@ -136,9 +136,9 @@ func TestPlaneCacheClearsCoefficients(t *testing.T) {
 			plane[i] = 128
 		}
 	}
-	got := *cache.analyze(&encoder, 1, 1, values, values, values, luma, 32, cb, cr, 16)
+	got := *cache.analyze(&encoder, 1, 1, true, true, values, values, values, luma, 32, cb, cr, 16)
 	var want planeMBAnalysis
-	encoder.analyzeMBPlane(&want, 1, 1, values, values, values, luma, 32, cb, cr, 16)
+	encoder.analyzeMBPlane(&want, 1, 1, true, true, values, values, values, luma, 32, cb, cr, 16)
 	// Then no coefficient or coded-block flag survives from the previous analysis.
 	if got != want {
 		t.Fatal("cached analysis retained stale coefficients or coded-block flags")

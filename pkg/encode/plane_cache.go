@@ -37,20 +37,24 @@ type planeMBSource struct {
 // analyze reuses an analysis only when the source, QP, and prediction neighbors match.
 // A source or QP change invalidates the entry without constructing its neighbor key.
 // The next matching source establishes a full key; a later match can reuse the result.
+// leftAvail and topAvail report whether the left and top macroblocks are in the
+// same slice and therefore usable as prediction neighbours.
 // The returned pointer belongs to the cache and may change on the next call.
-func (c *planeMBCache) analyze(e *FrameEncoder, mbX, mbY int, luma, cb, cr [4]uint8,
+func (c *planeMBCache) analyze(e *FrameEncoder, mbX, mbY int, leftAvail, topAvail bool,
+	luma, cb, cr [4]uint8,
 	reconY []uint8, strideY int, reconCb, reconCr []uint8, strideC int) *planeMBAnalysis {
 
 	source := planeMBSource{qp: e.QP, luma: luma, cb: cb, cr: cr}
 	if c.source != source {
 		c.source, c.valid = source, false
-		e.analyzeMBPlane(&c.result, mbX, mbY, luma, cb, cr,
+		e.analyzeMBPlane(&c.result, mbX, mbY, leftAvail, topAvail, luma, cb, cr,
 			reconY, strideY, reconCb, reconCr, strideC)
 		return &c.result
 	}
-	key := planeMBInputs(e.QP, mbX, mbY, luma, cb, cr, reconY, strideY, reconCb, reconCr, strideC)
+	key := planeMBInputs(e.QP, mbX, mbY, leftAvail, topAvail, luma, cb, cr,
+		reconY, strideY, reconCb, reconCr, strideC)
 	if !c.valid || c.key != key {
-		e.analyzeMBPlane(&c.result, mbX, mbY, luma, cb, cr,
+		e.analyzeMBPlane(&c.result, mbX, mbY, leftAvail, topAvail, luma, cb, cr,
 			reconY, strideY, reconCb, reconCr, strideC)
 		c.key, c.valid = key, true
 	} else {
@@ -60,11 +64,12 @@ func (c *planeMBCache) analyze(e *FrameEncoder, mbX, mbY int, luma, cb, cr [4]ui
 }
 
 // planeMBInputs captures available reconstructed top and left edges for all three planes.
-// Unavailable edges remain zero and are distinguished by the availability flags.
-func planeMBInputs(qp, mbX, mbY int, luma, cb, cr [4]uint8,
+// Unavailable edges (outside the picture or in another slice) remain zero and are
+// distinguished by the availability flags.
+func planeMBInputs(qp, mbX, mbY int, leftAvail, topAvail bool, luma, cb, cr [4]uint8,
 	reconY []uint8, strideY int, reconCb, reconCr []uint8, strideC int) planeMBKey {
 
-	key := planeMBKey{qp: qp, top: mbY > 0, left: mbX > 0, luma: luma, cb: cb, cr: cr}
+	key := planeMBKey{qp: qp, top: topAvail, left: leftAvail, luma: luma, cb: cb, cr: cr}
 	if key.top {
 		y := (mbY*16-1)*strideY + mbX*16
 		c := (mbY*8-1)*strideC + mbX*8

@@ -33,7 +33,7 @@ func TestQP0FlatMB(t *testing.T) {
 	reconCb, reconCr := make([]uint8, 8*8), make([]uint8, 8*8)
 	cbVals, crVals := pg.MBChromaSub(0, 0)
 	var analysis planeMBAnalysis
-	enc.analyzeMBPlane(&analysis, 0, 0, pg.MBLumaValues(0, 0), cbVals, crVals,
+	enc.analyzeMBPlane(&analysis, 0, 0, false, false, pg.MBLumaValues(0, 0), cbVals, crVals,
 		reconY, strideY, reconCb, reconCr, strideC)
 
 	if analysis.reconY[0] != 16 {

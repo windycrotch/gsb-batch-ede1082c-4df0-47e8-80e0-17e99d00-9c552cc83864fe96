@@ -35,10 +35,15 @@ func (sc *SliceContext) DecodedMBs() int {
 }
 
 // beginSlice records the slice p and resets the per-slice decoding state.
-// It returns the slice's number.
+// It returns the slice's number. Slices may arrive in any order, but two of
+// them may not cover the same macroblock.
 func (sc *SliceContext) beginSlice(p SliceParams) (int, error) {
 	if p.FirstMB < 0 || p.FirstMB >= sc.TotalMBs {
 		return 0, fmt.Errorf("first_mb_in_slice %d outside a picture of %d macroblocks", p.FirstMB, sc.TotalMBs)
+	}
+	if sc.MBs[p.FirstMB].SliceNum != 0 {
+		return 0, fmt.Errorf("mb %d: already decoded by slice %d",
+			p.FirstMB, sc.MBs[p.FirstMB].SliceNum)
 	}
 	sc.Slices = append(sc.Slices, p)
 	sc.QPY = p.SliceQPY
@@ -46,7 +51,11 @@ func (sc *SliceContext) beginSlice(p SliceParams) (int, error) {
 	return len(sc.Slices), nil
 }
 
-// beginMB assigns macroblock mbIdx to slice sliceNum.
+// beginMB assigns macroblock mbIdx to slice sliceNum. Slices may arrive out
+// of order, so a macroblock with a smaller index than ones already decoded is
+// normal; only re-decoding an already assigned macroblock is an error. The
+// macroblock is not counted by DecodedMBs until its data parses completely
+// (commitMB), so a slice truncated inside a macroblock reports it uncovered.
 func (sc *SliceContext) beginMB(mbIdx, sliceNum int) error {
 	if mbIdx >= sc.TotalMBs {
 		return fmt.Errorf("slice continues past the last macroblock %d", sc.TotalMBs-1)
@@ -56,8 +65,12 @@ func (sc *SliceContext) beginMB(mbIdx, sliceNum int) error {
 		return fmt.Errorf("mb %d: already decoded by slice %d", mbIdx, mb.SliceNum)
 	}
 	mb.SliceNum = sliceNum
-	sc.decodedMBs++
 	return nil
+}
+
+// commitMB records that macroblock mbIdx has parsed completely.
+func (sc *SliceContext) commitMB(mbIdx int) {
+	sc.decodedMBs++
 }
 
 // applyQPDelta sets the QPY of macroblock mb from mb_qp_delta (equation 7-37).
@@ -112,6 +125,7 @@ func (sc *SliceContext) DecodeSliceData(sliceData []byte, p SliceParams) error {
 		if err := dec.Err(); err != nil {
 			return fmt.Errorf("mb %d: %w", mbIdx, err)
 		}
+		sc.commitMB(mbIdx)
 		if endOfSlice == 1 {
 			return nil
 		}
@@ -337,7 +351,9 @@ func decodeIPCM(sc *SliceContext, mbIdx int) error {
 }
 
 // DecodeSliceDataCAVLC decodes the macroblocks of one CAVLC I-slice into sc.
-// br is positioned at the start of slice data (after header skip).
+// br is positioned at the start of slice data (after header skip). Slices may
+// arrive out of order: the macroblocks are written at the slice's
+// first_mb_in_slice positions regardless of arrival order.
 func (sc *SliceContext) DecodeSliceDataCAVLC(br *cavlc.BitReader, p SliceParams) error {
 	sliceNum, err := sc.beginSlice(p)
 	if err != nil {
@@ -345,8 +361,12 @@ func (sc *SliceContext) DecodeSliceDataCAVLC(br *cavlc.BitReader, p SliceParams)
 	}
 	sc.Br = br
 
-	// Decode macroblocks until the RBSP trailing bits (CAVLC has no end_of_slice_flag)
-	for mbIdx := p.FirstMB; ; mbIdx++ {
+	// Decode macroblocks until the RBSP trailing bits (CAVLC has no end_of_slice_flag).
+	mbIdx := p.FirstMB
+	for {
+		if mbIdx >= sc.TotalMBs {
+			return fmt.Errorf("slice continues past the last macroblock %d", sc.TotalMBs-1)
+		}
 		if err := sc.beginMB(mbIdx, sliceNum); err != nil {
 			return err
 		}
@@ -354,8 +374,11 @@ func (sc *SliceContext) DecodeSliceDataCAVLC(br *cavlc.BitReader, p SliceParams)
 			return fmt.Errorf("mb %d: %w", mbIdx, err)
 		}
 		if !br.MoreRBSPData() {
+			sc.commitMB(mbIdx)
 			return nil
 		}
+		sc.commitMB(mbIdx)
+		mbIdx++
 	}
 }
 

@@ -45,16 +45,19 @@ func rasterACToZigzag(rasterAC [15]int32) [15]int32 {
 // selectLumaModePlane picks the best I_16x16 luma prediction mode by evaluating
 // per-pixel prediction error until a perfect match is found. Ties keep the first candidate.
 // Returns the mode and the full per-pixel prediction array matching the decoder's behavior.
-func selectLumaModePlane(reconY []uint8, strideY, mbX, mbY int, lumaVals [4]uint8) (mode int, predArray [256]uint8) {
+// Vertical needs a top neighbour and Horizontal a left neighbour; modes without
+// their neighbour are not considered.
+func selectLumaModePlane(reconY []uint8, strideY, mbX, mbY int,
+	leftAvail, topAvail bool, lumaVals [4]uint8) (mode int, predArray [256]uint8) {
 	bestMode := 2
-	bestPred := lumaPredict16x16(reconY, strideY, mbX, mbY, 2)
+	bestPred := lumaPredict16x16(reconY, strideY, mbX, mbY, 2, topAvail, leftAvail)
 	bestErr := lumaPredErrorPlane(lumaVals, bestPred)
 	if bestErr == 0 {
 		return bestMode, bestPred
 	}
 
-	if mbY > 0 {
-		vPred := lumaPredict16x16(reconY, strideY, mbX, mbY, 0)
+	if topAvail {
+		vPred := lumaPredict16x16(reconY, strideY, mbX, mbY, 0, true, false)
 		vErr := lumaPredErrorPlane(lumaVals, vPred)
 		if vErr < bestErr {
 			bestMode, bestPred, bestErr = 0, vPred, vErr
@@ -64,8 +67,8 @@ func selectLumaModePlane(reconY []uint8, strideY, mbX, mbY int, lumaVals [4]uint
 		}
 	}
 
-	if mbX > 0 {
-		hPred := lumaPredict16x16(reconY, strideY, mbX, mbY, 1)
+	if leftAvail {
+		hPred := lumaPredict16x16(reconY, strideY, mbX, mbY, 1, false, true)
 		hErr := lumaPredErrorPlane(lumaVals, hPred)
 		if hErr < bestErr {
 			bestMode, bestPred, _ = 1, hPred, hErr
@@ -89,20 +92,21 @@ func lumaPredErrorPlane(lumaVals [4]uint8, pred [256]uint8) int {
 }
 
 // selectChromaModePlane picks the best chroma prediction mode using per-pixel predictions.
+// Vertical needs a top neighbour and Horizontal a left neighbour.
 func selectChromaModePlane(reconCb, reconCr []uint8, strideC, mbX, mbY int,
-	cbVals, crVals [4]uint8) (mode int, cbPred, crPred [64]uint8) {
+	leftAvail, topAvail bool, cbVals, crVals [4]uint8) (mode int, cbPred, crPred [64]uint8) {
 
 	bestMode := 0
-	bestCbPred := chromaPredict8x8(reconCb, strideC, mbX, mbY, 0)
-	bestCrPred := chromaPredict8x8(reconCr, strideC, mbX, mbY, 0)
+	bestCbPred := chromaPredict8x8(reconCb, strideC, mbX, mbY, 0, topAvail, leftAvail)
+	bestCrPred := chromaPredict8x8(reconCr, strideC, mbX, mbY, 0, topAvail, leftAvail)
 	bestErr := chromaPredErrorPlane(cbVals, crVals, bestCbPred, bestCrPred)
 	if bestErr == 0 {
 		return bestMode, bestCbPred, bestCrPred
 	}
 
-	if mbY > 0 {
-		vCb := chromaPredict8x8(reconCb, strideC, mbX, mbY, 2)
-		vCr := chromaPredict8x8(reconCr, strideC, mbX, mbY, 2)
+	if topAvail {
+		vCb := chromaPredict8x8(reconCb, strideC, mbX, mbY, 2, true, false)
+		vCr := chromaPredict8x8(reconCr, strideC, mbX, mbY, 2, true, false)
 		vErr := chromaPredErrorPlane(cbVals, crVals, vCb, vCr)
 		if vErr < bestErr {
 			bestMode, bestCbPred, bestCrPred, bestErr = 2, vCb, vCr, vErr
@@ -112,9 +116,9 @@ func selectChromaModePlane(reconCb, reconCr []uint8, strideC, mbX, mbY int,
 		}
 	}
 
-	if mbX > 0 {
-		hCb := chromaPredict8x8(reconCb, strideC, mbX, mbY, 1)
-		hCr := chromaPredict8x8(reconCr, strideC, mbX, mbY, 1)
+	if leftAvail {
+		hCb := chromaPredict8x8(reconCb, strideC, mbX, mbY, 1, false, true)
+		hCr := chromaPredict8x8(reconCr, strideC, mbX, mbY, 1, false, true)
 		hErr := chromaPredErrorPlane(cbVals, crVals, hCb, hCr)
 		if hErr < bestErr {
 			bestMode, bestCbPred, bestCrPred, _ = 1, hCb, hCr, hErr
@@ -254,13 +258,20 @@ func reconstructChromaPixel(quantDC [4]int32, predArray [64]uint8, qpc int,
 }
 
 // encodeMBPlane encodes a macroblock using PlaneGrid quad values (CAVLC).
-func (e *FrameEncoder) encodeMBPlane(w *BitWriter, mbX, mbY int,
+// slice is the index of the macroblock's slice within bounds; a neighbour in
+// another slice is treated as unavailable (clause 6.4.9).
+func (e *FrameEncoder) encodeMBPlane(w *BitWriter, mbX, mbY, slice int, bounds []int,
 	lumaVals [4]uint8, cbVals, crVals [4]uint8,
 	nCLuma [][]int, nCCb, nCCr [][]int,
 	reconY []uint8, strideY int, reconCb, reconCr []uint8, strideC int,
 	cache *planeMBCache) error {
 
-	analysis := cache.analyze(e, mbX, mbY, lumaVals, cbVals, crVals,
+	mbWidth := len(nCLuma[0]) / 4
+	mbIdx := mbY*mbWidth + mbX
+	leftAvail := mbX > 0 && sliceOfMB(bounds, mbIdx-1) == slice
+	topAvail := mbY > 0 && sliceOfMB(bounds, mbIdx-mbWidth) == slice
+
+	analysis := cache.analyze(e, mbX, mbY, leftAvail, topAvail, lumaVals, cbVals, crVals,
 		reconY, strideY, reconCb, reconCr, strideC)
 
 	// Determine I_16x16 mb_type
@@ -277,7 +288,7 @@ func (e *FrameEncoder) encodeMBPlane(w *BitWriter, mbX, mbY int,
 
 	// Intra16x16DCLevel — bitstream uses zig-zag scan order
 	dcZZ := rasterToZigzag4x4(analysis.quantDC)
-	nCDC := computeNC4x4(nCLuma, mbX*4, mbY*4)
+	nCDC := e.computeNC4x4Sliced(nCLuma, mbX*4, mbY*4, mbX, mbY, mbWidth, slice, bounds)
 	EncodeResidualBlock(w, dcZZ[:], nCDC, 16)
 
 	// Intra16x16ACLevel — bitstream uses zig-zag scan order (skipping DC)
@@ -286,7 +297,7 @@ func (e *FrameEncoder) encodeMBPlane(w *BitWriter, mbX, mbY int,
 			bx := inverseRasterX4x4[blk]
 			by := inverseRasterY4x4[blk]
 			acZZ := rasterACToZigzag(analysis.quantAC[blk])
-			nC := computeNC4x4(nCLuma, mbX*4+bx/4, mbY*4+by/4)
+			nC := e.computeNC4x4Sliced(nCLuma, mbX*4+bx/4, mbY*4+by/4, mbX, mbY, mbWidth, slice, bounds)
 			nNZ := EncodeResidualBlock(w, acZZ[:], nC, 15)
 			nCLuma[mbY*4+by/4][mbX*4+bx/4] = nNZ
 		}
@@ -329,24 +340,29 @@ func (e *FrameEncoder) encodeMBPlane(w *BitWriter, mbX, mbY int,
 }
 
 // encodeMBCABACPlane encodes a macroblock using PlaneGrid quad values (CABAC).
+// slice is the index of the macroblock's slice within bounds; a neighbour in
+// another slice is treated as unavailable (clause 6.4.9).
 func (e *FrameEncoder) encodeMBCABACPlane(enc *cabac.Encoder, ctx []cabac.CtxState,
-	mbStates []encMBState, mbIdx, mbX, mbY int,
+	mbStates []encMBState, mbIdx, mbX, mbY, slice int, bounds []int,
 	lumaVals [4]uint8, cbVals, crVals [4]uint8,
-	mbWidth, _ int,
+	mbWidth, mbHeight int,
 	reconY []uint8, strideY int, reconCb, reconCr []uint8, strideC int,
 	cache *planeMBCache) error {
 
-	analysis := cache.analyze(e, mbX, mbY, lumaVals, cbVals, crVals,
+	leftAvail := mbX > 0 && sliceOfMB(bounds, mbIdx-1) == slice
+	topAvail := mbY > 0 && sliceOfMB(bounds, mbIdx-mbWidth) == slice
+
+	analysis := cache.analyze(e, mbX, mbY, leftAvail, topAvail, lumaVals, cbVals, crVals,
 		reconY, strideY, reconCb, reconCr, strideC)
 	mbType := 1 + analysis.lumaMode + 4*analysis.chromaCBP + 12*analysis.lumaCBP
 
 	// --- CABAC encoding of syntax elements ---
 
 	var leftState, topState *encMBState
-	if mbX > 0 {
+	if leftAvail {
 		leftState = &mbStates[mbIdx-1]
 	}
-	if mbY > 0 {
+	if topAvail {
 		topState = &mbStates[mbIdx-mbWidth]
 	}
 
@@ -369,7 +385,7 @@ func (e *FrameEncoder) encodeMBCABACPlane(enc *cabac.Encoder, ctx []cabac.CtxSta
 	// Intra16x16ACLevel — bitstream uses zig-zag scan order (skipping DC)
 	if analysis.lumaCBP != 0 {
 		for blk := range 16 {
-			cbfCtx := deriveACCBFCtx(mbStates, mbIdx, mbX, mbY, mbWidth, blk)
+			cbfCtx := deriveACCBFCtx(mbStates, mbIdx, mbX, mbY, mbWidth, blk, slice, bounds)
 			acZZ := rasterACToZigzag(analysis.quantAC[blk])
 			cbf := encodeResidualBlockCABAC(enc, ctx, encCtxBlockCatIntra16x16AC, cbfCtx, acZZ[:], 15)
 			mbStates[mbIdx].codedBlockFlag[encCtxBlockCatIntra16x16AC][blk] = cbf
@@ -413,7 +429,9 @@ func (e *FrameEncoder) encodeMBCABACPlane(enc *cabac.Encoder, ctx []cabac.CtxSta
 }
 
 // deriveACCBFCtx derives the coded_block_flag context for Intra16x16AC blocks.
-func deriveACCBFCtx(mbStates []encMBState, mbIdx, mbX, mbY, mbWidth, blk int) int {
+// Neighbouring macroblocks in another slice count as unavailable (cond=1).
+func deriveACCBFCtx(mbStates []encMBState, mbIdx, mbX, mbY, mbWidth, blk,
+	slice int, bounds []int) int {
 	bx := inverseRasterX4x4[blk] / 4 // 0-3 column index within MB
 	by := inverseRasterY4x4[blk] / 4 // 0-3 row index within MB
 
@@ -425,7 +443,7 @@ func deriveACCBFCtx(mbStates []encMBState, mbIdx, mbX, mbY, mbWidth, blk int) in
 		// Same MB: find the block to the left
 		leftBlk := findBlock4x4(bx-1, by)
 		condA = int(mbStates[mbIdx].codedBlockFlag[encCtxBlockCatIntra16x16AC][leftBlk])
-	} else if mbX > 0 {
+	} else if mbX > 0 && sliceOfMB(bounds, mbIdx-1) == slice {
 		// Previous MB: rightmost column (bx=3)
 		leftBlk := findBlock4x4(3, by)
 		condA = int(mbStates[mbIdx-1].codedBlockFlag[encCtxBlockCatIntra16x16AC][leftBlk])
@@ -435,7 +453,7 @@ func deriveACCBFCtx(mbStates []encMBState, mbIdx, mbX, mbY, mbWidth, blk int) in
 	if by > 0 {
 		topBlk := findBlock4x4(bx, by-1)
 		condB = int(mbStates[mbIdx].codedBlockFlag[encCtxBlockCatIntra16x16AC][topBlk])
-	} else if mbY > 0 {
+	} else if mbY > 0 && sliceOfMB(bounds, mbIdx-mbWidth) == slice {
 		topBlk := findBlock4x4(bx, 3)
 		condB = int(mbStates[mbIdx-mbWidth].codedBlockFlag[encCtxBlockCatIntra16x16AC][topBlk])
 	}

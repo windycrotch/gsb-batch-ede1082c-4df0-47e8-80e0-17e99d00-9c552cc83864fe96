@@ -26,17 +26,19 @@ type planeMBAnalysis struct {
 // analyzeMBPlane overwrites result using the source quadrants and reconstructed neighbors.
 // It selects luma and chroma prediction modes, quantizes their residuals, and reconstructs
 // pixels for subsequent macroblocks. Entropy coding is performed separately.
+// leftAvail and topAvail report whether the left and top macroblocks are in the
+// same slice; neighbours in another slice do not exist for prediction.
 func (e *FrameEncoder) analyzeMBPlane(result *planeMBAnalysis,
-	mbX, mbY int, lumaVals, cbVals, crVals [4]uint8,
+	mbX, mbY int, leftAvail, topAvail bool, lumaVals, cbVals, crVals [4]uint8,
 	reconY []uint8, strideY int, reconCb, reconCr []uint8, strideC int) {
 
-	lumaMode, lumaPred := selectLumaModePlane(reconY, strideY, mbX, mbY, lumaVals)
+	lumaMode, lumaPred := selectLumaModePlane(reconY, strideY, mbX, mbY, leftAvail, topAvail, lumaVals)
 	result.lumaMode = lumaMode
 	quantizeLumaPlane(e.QP, lumaVals, &lumaPred, result)
 	result.reconY = reconstructLumaPixel(result.quantDC, result.quantAC, lumaPred, e.QP, result.lumaCBP)
 
 	chromaMode, cbPred, crPred := selectChromaModePlane(
-		reconCb, reconCr, strideC, mbX, mbY, cbVals, crVals)
+		reconCb, reconCr, strideC, mbX, mbY, leftAvail, topAvail, cbVals, crVals)
 	result.chromaMode = chromaMode
 	qpc := ChromaQP(e.QP)
 	result.quantCbDC = quantizeChromaPlane(qpc, cbVals, cbPred)

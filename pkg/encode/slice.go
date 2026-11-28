@@ -3,6 +3,7 @@ package encode
 // IDRSliceHeader collects the SPS/PPS-derived fields needed to write a
 // well-formed IDR slice header against arbitrary parameter sets.
 type IDRSliceHeader struct {
+	FirstMB                     uint32 // first_mb_in_slice
 	QPDelta                     int32  // slice_qp_delta = sliceQP - (26 + pic_init_qp_minus26)
 	DisableDeblock              int    // 0=enable, 1=disable, 2=disable across slices
 	IDRPicID                    uint32 // idr_pic_id
@@ -17,8 +18,8 @@ type IDRSliceHeader struct {
 // the supplied parameter-set-derived values. Does NOT include the NALU
 // header byte (that's written separately).
 func WriteSliceHeader(w *BitWriter, h IDRSliceHeader) {
-	// first_mb_in_slice = 0
-	w.WriteUE(0)
+	// first_mb_in_slice
+	w.WriteUE(h.FirstMB)
 	// slice_type = 2 (I-slice, not 7 which is "all I")
 	w.WriteUE(2)
 	// pic_parameter_set_id

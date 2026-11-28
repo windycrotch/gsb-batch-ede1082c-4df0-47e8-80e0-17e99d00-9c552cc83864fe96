@@ -39,12 +39,58 @@ type FrameEncoder struct {
 	// pps_id=0, pic_init_qp=26).
 	SPS *avc.SPS
 	PPS *avc.PPS
+
+	// SliceFirstMBs optionally splits the picture into several IDR slices:
+	// it is the sorted list of the first_mb_in_slice of every slice, and
+	// must start with 0. Each slice covers the macroblocks from its entry
+	// up to the next entry (or the end of the picture). Empty or nil means
+	// a single slice over the whole picture. Neighbouring macroblocks in
+	// different slices are treated as unavailable, as clause 6.4.9 requires.
+	SliceFirstMBs []int
+}
+
+// sliceBoundaries returns the first macroblock index of each slice of the
+// picture, in raster order. A picture without SliceFirstMBs is one slice.
+func (e *FrameEncoder) sliceBoundaries(totalMBs int) ([]int, error) {
+	if len(e.SliceFirstMBs) == 0 {
+		return []int{0}, nil
+	}
+	bounds := append([]int(nil), e.SliceFirstMBs...)
+	if bounds[0] != 0 {
+		return nil, fmt.Errorf("SliceFirstMBs must start with 0, got %d", bounds[0])
+	}
+	for i := 1; i < len(bounds); i++ {
+		if bounds[i] <= bounds[i-1] {
+			return nil, fmt.Errorf("SliceFirstMBs must be strictly increasing: %d follows %d",
+				bounds[i], bounds[i-1])
+		}
+		if bounds[i] >= totalMBs {
+			return nil, fmt.Errorf("slice boundary %d is outside a picture of %d macroblocks",
+				bounds[i], totalMBs)
+		}
+	}
+	return bounds, nil
+}
+
+// sliceOfMB returns the index within bounds of the slice that contains
+// macroblock mbIdx.
+func sliceOfMB(bounds []int, mbIdx int) int {
+	slice := 0
+	for i, first := range bounds {
+		if first <= mbIdx {
+			slice = i
+		} else {
+			break
+		}
+	}
+	return slice
 }
 
 // idrSliceHeader returns the slice-header fields for an IDR slice using
 // the encoder's SPS/PPS overrides if set, otherwise hi264's defaults.
-func (e *FrameEncoder) idrSliceHeader(idrPicID uint32) IDRSliceHeader {
+func (e *FrameEncoder) idrSliceHeader(idrPicID uint32, firstMB int) IDRSliceHeader {
 	h := IDRSliceHeader{
+		FirstMB:                     uint32(firstMB),
 		QPDelta:                     int32(e.QP - 26),
 		DisableDeblock:              e.DisableDeblock,
 		IDRPicID:                    idrPicID,
@@ -174,60 +220,71 @@ func (e *FrameEncoder) encodeSliceCAVLC(idrPicID uint32) ([]byte, error) {
 	mbHeight := pg.MBHeight()
 	width := mbWidth * 16
 	height := mbHeight * 16
+	totalMBs := mbWidth * mbHeight
 
-	// Build slice (header + MB data) in a single BitWriter to maintain bit alignment
-	sliceW := NewBitWriter()
-	WriteSliceHeader(sliceW, e.idrSliceHeader(idrPicID))
-
-	// Encode macroblocks
-	// Track nC (number of non-zero coefficients) per 4x4 block for context
-	// nC is computed from neighbors A (left) and B (above)
-	nCLuma := make([][]int, mbHeight*4)
-	for i := range nCLuma {
-		nCLuma[i] = make([]int, mbWidth*4)
-	}
-	nCCb := make([][]int, mbHeight*2)
-	for i := range nCCb {
-		nCCb[i] = make([]int, mbWidth*2)
-	}
-	nCCr := make([][]int, mbHeight*2)
-	for i := range nCCr {
-		nCCr[i] = make([]int, mbWidth*2)
+	bounds, err := e.sliceBoundaries(totalMBs)
+	if err != nil {
+		return nil, err
 	}
 
-	// Reconstructed pixel values (needed for DC prediction of neighbors)
-	// Use flat slices with stride to minimize allocations.
+	// Reconstructed pixel values (needed for DC prediction of neighbors).
+	// They span the whole picture, but macroblocks of a new slice never use
+	// neighbours in another slice.
 	strideY := width
 	strideC := width / 2
 	reconY := make([]uint8, height*strideY)
 	reconCb := make([]uint8, (height/2)*strideC)
 	reconCr := make([]uint8, (height/2)*strideC)
 
-	var blockCache planeMBCache
-	for mbY := range mbHeight {
-		for mbX := range mbWidth {
+	var out bytes.Buffer
+	for si, firstMB := range bounds {
+		lastMB := totalMBs - 1
+		if si+1 < len(bounds) {
+			lastMB = bounds[si+1] - 1
+		}
+
+		// Per-slice state: nC tables and the analysis cache start fresh.
+		nCLuma := make([][]int, mbHeight*4)
+		for i := range nCLuma {
+			nCLuma[i] = make([]int, mbWidth*4)
+		}
+		nCCb := make([][]int, mbHeight*2)
+		for i := range nCCb {
+			nCCb[i] = make([]int, mbWidth*2)
+		}
+		nCCr := make([][]int, mbHeight*2)
+		for i := range nCCr {
+			nCCr[i] = make([]int, mbWidth*2)
+		}
+		var blockCache planeMBCache
+
+		// Build slice (header + MB data) in a single BitWriter.
+		sliceW := NewBitWriter()
+		WriteSliceHeader(sliceW, e.idrSliceHeader(idrPicID, firstMB))
+
+		for mbIdx := firstMB; mbIdx <= lastMB; mbIdx++ {
+			mbX := mbIdx % mbWidth
+			mbY := mbIdx / mbWidth
 			lumaVals := pg.MBLumaValues(mbX, mbY)
 			cbVals, crVals := pg.MBChromaSub(mbX, mbY)
 
-			err := e.encodeMBPlane(sliceW, mbX, mbY, lumaVals, cbVals, crVals,
-				nCLuma, nCCb, nCCr, reconY, strideY, reconCb, reconCr, strideC, &blockCache)
-			if err != nil {
+			if err := e.encodeMBPlane(sliceW, mbX, mbY, si, bounds,
+				lumaVals, cbVals, crVals,
+				nCLuma, nCCb, nCCr, reconY, strideY, reconCb, reconCr, strideC, &blockCache); err != nil {
 				return nil, fmt.Errorf("encode MB (%d,%d): %w", mbX, mbY, err)
 			}
 		}
+
+		// RBSP trailing bits
+		sliceW.WriteBit(1) // rbsp_stop_one_bit
+		sliceW.AlignToByte()
+
+		if err := WriteNALU(&out, 5, 3, sliceW.Bytes()); err != nil {
+			return nil, fmt.Errorf("write IDR: %w", err)
+		}
 	}
 
-	// RBSP trailing bits
-	sliceW.WriteBit(1) // rbsp_stop_one_bit
-	sliceW.AlignToByte()
-
-	var buf bytes.Buffer
-	sliceRBSP := sliceW.Bytes()
-	if err := WriteNALU(&buf, 5, 3, sliceRBSP); err != nil {
-		return nil, fmt.Errorf("write IDR: %w", err)
-	}
-
-	return buf.Bytes(), nil
+	return out.Bytes(), nil
 }
 
 // encMBState tracks encoder-side MB state for CABAC context derivation.
@@ -247,65 +304,74 @@ func (e *FrameEncoder) encodeSliceCABAC(idrPicID uint32) ([]byte, error) {
 	mbHeight := pg.MBHeight()
 	width := mbWidth * 16
 	height := mbHeight * 16
+	totalMBs := mbWidth * mbHeight
 
-	// Build slice header with CABAC alignment
-	headerW := NewBitWriter()
-	WriteSliceHeaderCABAC(headerW, e.idrSliceHeader(idrPicID))
-	headerBytes := headerW.Bytes()
+	bounds, err := e.sliceBoundaries(totalMBs)
+	if err != nil {
+		return nil, err
+	}
 
-	// Initialize CABAC encoder and context models
-	enc := cabac.NewEncoder()
-	models := context.InitModels(e.QP, 2, 0) // sliceType=2 (I-slice)
-	ctx := models[:]
-
-	// MB state for neighbor context derivation
-	mbStates := make([]encMBState, mbWidth*mbHeight)
-
-	// Reconstructed pixel values (needed for DC prediction of neighbors)
-	// Use flat slices with stride to minimize allocations.
+	// Reconstructed pixel values span the whole picture; macroblocks of a
+	// new slice never use the neighbours in another slice.
 	strideY := width
 	strideC := width / 2
 	reconY := make([]uint8, height*strideY)
 	reconCb := make([]uint8, (height/2)*strideC)
 	reconCr := make([]uint8, (height/2)*strideC)
 
-	var blockCache planeMBCache
-	for mbY := range mbHeight {
-		for mbX := range mbWidth {
+	var out bytes.Buffer
+	for si, firstMB := range bounds {
+		lastMB := totalMBs - 1
+		if si+1 < len(bounds) {
+			lastMB = bounds[si+1] - 1
+		}
+
+		// Build slice header with CABAC alignment.
+		headerW := NewBitWriter()
+		WriteSliceHeaderCABAC(headerW, e.idrSliceHeader(idrPicID, firstMB))
+		headerBytes := headerW.Bytes()
+
+		// Each slice initializes its own CABAC engine and context models,
+		// and keeps per-macroblock neighbour state for this slice only.
+		enc := cabac.NewEncoder()
+		models := context.InitModels(e.QP, 2, 0) // sliceType=2 (I-slice)
+		ctx := models[:]
+		mbStates := make([]encMBState, totalMBs)
+		var blockCache planeMBCache
+
+		for mbIdx := firstMB; mbIdx <= lastMB; mbIdx++ {
+			mbX := mbIdx % mbWidth
+			mbY := mbIdx / mbWidth
 			lumaVals := pg.MBLumaValues(mbX, mbY)
 			cbVals, crVals := pg.MBChromaSub(mbX, mbY)
 
-			mbIdx := mbY*mbWidth + mbX
-			err := e.encodeMBCABACPlane(enc, ctx, mbStates, mbIdx, mbX, mbY,
+			if err := e.encodeMBCABACPlane(enc, ctx, mbStates, mbIdx, mbX, mbY, si, bounds,
 				lumaVals, cbVals, crVals,
-				mbWidth, mbHeight, reconY, strideY, reconCb, reconCr, strideC, &blockCache)
-			if err != nil {
+				mbWidth, mbHeight, reconY, strideY, reconCb, reconCr, strideC, &blockCache); err != nil {
 				return nil, fmt.Errorf("encode MB (%d,%d): %w", mbX, mbY, err)
 			}
 
-			// end_of_slice: terminate(1) for last MB, terminate(0) otherwise
-			isLast := mbY == mbHeight-1 && mbX == mbWidth-1
-			if isLast {
+			// end_of_slice: terminate(1) for the slice's last MB, terminate(0) otherwise.
+			if mbIdx == lastMB {
 				enc.EncodeTerminate(1)
 			} else {
 				enc.EncodeTerminate(0)
 			}
 		}
+
+		cabacBytes := enc.Flush()
+
+		// Concatenate header + CABAC data as RBSP
+		sliceRBSP := make([]byte, 0, len(headerBytes)+len(cabacBytes))
+		sliceRBSP = append(sliceRBSP, headerBytes...)
+		sliceRBSP = append(sliceRBSP, cabacBytes...)
+
+		if err := WriteNALU(&out, 5, 3, sliceRBSP); err != nil {
+			return nil, fmt.Errorf("write IDR: %w", err)
+		}
 	}
 
-	cabacBytes := enc.Flush()
-
-	// Concatenate header + CABAC data as RBSP
-	sliceRBSP := make([]byte, 0, len(headerBytes)+len(cabacBytes))
-	sliceRBSP = append(sliceRBSP, headerBytes...)
-	sliceRBSP = append(sliceRBSP, cabacBytes...)
-
-	var buf bytes.Buffer
-	if err := WriteNALU(&buf, 5, 3, sliceRBSP); err != nil {
-		return nil, fmt.Errorf("write IDR: %w", err)
-	}
-
-	return buf.Bytes(), nil
+	return out.Bytes(), nil
 }
 
 // deriveDCCBFCtx derives the coded_block_flag context for Intra16x16DC.
@@ -336,10 +402,9 @@ func deriveChromaDCCBFCtx(left, top *encMBState, iCbCr int) int {
 	return condA + 2*condB
 }
 
-func computeLumaDCPred(reconY []uint8, strideY, mbX, mbY int) uint8 {
-	hasTop := mbY > 0
-	hasLeft := mbX > 0
-
+// computeLumaDCPred computes the I_16x16 DC prediction from the available
+// neighbours. hasTop and hasLeft describe picture edges or slice boundaries.
+func computeLumaDCPred(reconY []uint8, strideY, mbX, mbY int, hasTop, hasLeft bool) uint8 {
 	if !hasTop && !hasLeft {
 		return 128
 	}
@@ -371,8 +436,9 @@ func computeLumaDCPred(reconY []uint8, strideY, mbX, mbY int) uint8 {
 
 // lumaPredict16x16 computes the per-pixel I_16x16 prediction array for the given mode.
 // This matches the decoder's prediction: V mode uses the full top row, H mode uses
-// the full left column, DC mode uses a uniform value.
-func lumaPredict16x16(reconY []uint8, strideY, mbX, mbY, mode int) [256]uint8 {
+// the full left column, DC mode uses a uniform value. hasTop/hasLeft describe
+// picture edges or slice boundaries; V/H are only requested when their edge exists.
+func lumaPredict16x16(reconY []uint8, strideY, mbX, mbY, mode int, hasTop, hasLeft bool) [256]uint8 {
 	var pred [256]uint8
 	switch mode {
 	case 0: // Vertical — each column gets top row pixel
@@ -391,7 +457,7 @@ func lumaPredict16x16(reconY []uint8, strideY, mbX, mbY, mode int) [256]uint8 {
 			}
 		}
 	case 2: // DC — uniform value
-		dcVal := computeLumaDCPred(reconY, strideY, mbX, mbY)
+		dcVal := computeLumaDCPred(reconY, strideY, mbX, mbY, hasTop, hasLeft)
 		for i := range pred {
 			pred[i] = dcVal
 		}
@@ -401,12 +467,13 @@ func lumaPredict16x16(reconY []uint8, strideY, mbX, mbY, mode int) [256]uint8 {
 
 // chromaPredict8x8 computes the per-pixel chroma prediction array for the given mode.
 // This matches the decoder's chroma prediction: DC gives per-sub-block averages,
-// V copies the top row, H copies the left column.
-func chromaPredict8x8(recon []uint8, strideC, mbX, mbY, mode int) [64]uint8 {
+// V copies the top row, H copies the left column. V/H are only requested when
+// their edge is available (picture edge or slice boundary makes it unavailable).
+func chromaPredict8x8(recon []uint8, strideC, mbX, mbY, mode int, hasTop, hasLeft bool) [64]uint8 {
 	var pred [64]uint8
 	switch mode {
 	case 0: // DC — per-sub-block DC prediction
-		dcPreds := computeChromaDCPreds4x4(recon, strideC, mbX, mbY)
+		dcPreds := computeChromaDCPreds4x4(recon, strideC, mbX, mbY, hasTop, hasLeft)
 		for blk := range 4 {
 			x0 := (blk % 2) * 4
 			y0 := (blk / 2) * 4
@@ -445,10 +512,8 @@ func absInt(v int) int {
 // computeChromaDCPreds4x4 computes per-sub-block chroma DC predictions,
 // matching the decoder's predictChromaDC8x8 (spec section 8.3.4.1).
 // Returns [4]uint8 for sub-blocks: TL(0), TR(1), BL(2), BR(3).
-func computeChromaDCPreds4x4(recon []uint8, strideC, mbX, mbY int) [4]uint8 {
-	hasTop := mbY > 0
-	hasLeft := mbX > 0
-
+// hasTop and hasLeft describe picture edges or slice boundaries.
+func computeChromaDCPreds4x4(recon []uint8, strideC, mbX, mbY int, hasTop, hasLeft bool) [4]uint8 {
 	var top [8]int
 	var left [8]int
 	if hasTop {
@@ -524,6 +589,35 @@ func computeChromaDCPreds4x4(recon []uint8, strideC, mbX, mbY int) [4]uint8 {
 func computeNC4x4(nCLuma [][]int, blkX, blkY int) int {
 	hasA := blkX > 0
 	hasB := blkY > 0
+
+	nA, nB := 0, 0
+	if hasA {
+		nA = nCLuma[blkY][blkX-1]
+	}
+	if hasB {
+		nB = nCLuma[blkY-1][blkX]
+	}
+
+	if hasA && hasB {
+		return (nA + nB + 1) / 2
+	}
+	if hasA {
+		return nA
+	}
+	if hasB {
+		return nB
+	}
+	return 0
+}
+
+// computeNC4x4Sliced is computeNC4x4 with slice boundaries: a 4x4 block
+// neighbour in another macroblock counts only when that macroblock is in the
+// same slice, otherwise nC uses nA=0/nB=0 as for an unavailable neighbour.
+func (e *FrameEncoder) computeNC4x4Sliced(nCLuma [][]int, blkX, blkY, mbX, mbY, mbWidth,
+	slice int, bounds []int) int {
+	mbIdx := mbY*mbWidth + mbX
+	hasA := blkX > 0 || (mbX > 0 && sliceOfMB(bounds, mbIdx-1) == slice)
+	hasB := blkY > 0 || (mbY > 0 && sliceOfMB(bounds, mbIdx-mbWidth) == slice)
 
 	nA, nB := 0, 0
 	if hasA {
