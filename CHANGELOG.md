@@ -2,6 +2,10 @@
 
 All major changes to this project will be documented in this file.
 
+## [Unreleased]
+- Add `MidiInput::subscribe_port_changes` / `MidiOutput::subscribe_port_changes` to be told when ports are added, removed or renamed, with one batch per check and per subscriber. Cancelling a subscription (by dropping it or calling `unsubscribe`) stops delivery and waits for a running callback on another thread to finish.
+- `MidiOutputConnection::send` returns the new `SendError::PortDisconnected` once the port it was connected to has been removed, instead of silently sending, and does not start working again if a port with the same id reappears. A rename does not break the connection.
+
 ## [0.11.2] 2026-11-25
 - Add a Windows MIDI Services Preview backend (winmidi2 feature) ([#211](https://github.com/Boddlnagg/midir/pull/211) - thanks @Psychlist1972)
 - android: Update jni deps and API calls ([#212](https://github.com/Boddlnagg/midir/pull/212) - thanks @msub2)

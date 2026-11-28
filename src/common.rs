@@ -1,5 +1,7 @@
 #![deny(missing_docs)]
 
+use std::collections::HashSet;
+
 use backend::{
     MidiInput as MidiInputImpl, MidiInputConnection as MidiInputConnectionImpl,
     MidiInputPort as MidiInputPortImpl, MidiOutput as MidiOutputImpl,
@@ -7,7 +9,50 @@ use backend::{
 };
 use errors::*;
 
+use crate::watch::{self, PortChange, PortChangeSubscription, PortEntry};
 use crate::{backend, errors, Ignore, InitError};
+
+/// Reads the current input ports and the matching port list snapshot.
+///
+/// Every id and name in the snapshot comes from the same enumeration and the same port object,
+/// so an id is never paired with another port's name. If a backend were to report the same id
+/// twice, only the first occurrence is kept, so a snapshot never contains an id in two places.
+fn input_snapshot(imp: &MidiInputImpl) -> (MidiInputPorts, Vec<PortEntry>) {
+    let ports = imp.ports_internal();
+    let mut entries = Vec::with_capacity(ports.len());
+    let mut kept = Vec::with_capacity(ports.len());
+    let mut seen = HashSet::with_capacity(ports.len());
+    for port in ports {
+        let id = port.id();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = imp.port_name(&port.imp).unwrap_or_default();
+        entries.push(PortEntry::new(id, name));
+        kept.push(port);
+    }
+    (kept, entries)
+}
+
+/// Reads the current output ports and the matching port list snapshot.
+///
+/// See [`input_snapshot`] for the consistency guarantees.
+fn output_snapshot(imp: &MidiOutputImpl) -> (MidiOutputPorts, Vec<PortEntry>) {
+    let ports = imp.ports_internal();
+    let mut entries = Vec::with_capacity(ports.len());
+    let mut kept = Vec::with_capacity(ports.len());
+    let mut seen = HashSet::with_capacity(ports.len());
+    for port in ports {
+        let id = port.id();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = imp.port_name(&port.imp).unwrap_or_default();
+        entries.push(PortEntry::new(id, name));
+        kept.push(port);
+    }
+    (kept, entries)
+}
 
 /// Trait that abstracts over input and output ports.
 pub trait MidiIO {
@@ -75,13 +120,55 @@ impl MidiInput {
     /// The resulting vector contains one object per port, which you can use to
     /// query metadata about the port or connect to it in order to receive
     /// MIDI messages.
+    ///
+    /// When a [`subscribe_port_changes`](MidiInput::subscribe_port_changes)
+    /// subscription is active, reading the ports also refreshes the port list
+    /// that changes are detected from.
     pub fn ports(&self) -> MidiInputPorts {
-        self.imp.ports_internal()
+        self.ports_and_refresh().0
+    }
+
+    /// Reads the ports and updates the change tracker, so that changes are noticed even when
+    /// nobody subscribed.
+    fn ports_and_refresh(&self) -> (MidiInputPorts, Vec<PortEntry>) {
+        let (ports, entries) = input_snapshot(&self.imp);
+        watch::input().observe(entries.clone());
+        (ports, entries)
     }
 
     /// Get the number of available MIDI input ports that *midir* can connect to.
     pub fn port_count(&self) -> usize {
         self.imp.port_count()
+    }
+
+    /// Subscribe to changes of the set of MIDI input ports.
+    ///
+    /// `callback` is called with the changes that happened since the previous call: ports
+    /// that appeared, ports that went away, and ports that were renamed. All changes that are
+    /// detected at the same time are passed in one call, in one batch. Removals are listed
+    /// before additions and renames.
+    ///
+    /// Ports that already exist when the subscription is made are not reported as added. Each
+    /// subscription is independent: subscribing twice delivers every change to both callbacks.
+    ///
+    /// Checking for changes happens when the port list is read, either through
+    /// [`ports`](MidiInput::ports) or by the callback of a subscription to the other direction.
+    /// The callback runs on whichever thread noticed the change, never with an internal lock
+    /// held. This means the callback may read the port list or even cancel its own
+    /// subscription.
+    ///
+    /// The subscription is cancelled when the returned [`PortChangeSubscription`] is dropped.
+    /// After cancellation, no callback starts any more.
+    ///
+    /// This works with every backend, and needs no feature flags. Backends that can notice port
+    /// changes on their own may report them sooner, but all of them report them no later than
+    /// the next time the port list is read.
+    pub fn subscribe_port_changes<F>(&self, mut callback: F) -> PortChangeSubscription
+    where
+        F: FnMut(&[PortChange]) + Send + 'static,
+    {
+        let (_, entries) = input_snapshot(&self.imp);
+        watch::input().subscribe(entries, Box::new(move |changes| callback(changes)))
     }
 
     /// Get the name of a specified MIDI input port.
@@ -146,15 +233,15 @@ impl MidiIO for MidiInput {
     type Port = MidiInputPort;
 
     fn ports(&self) -> MidiInputPorts {
-        self.imp.ports_internal()
+        MidiInput::ports(self)
     }
 
     fn port_count(&self) -> usize {
-        self.imp.port_count()
+        MidiInput::port_count(self)
     }
 
     fn port_name(&self, port: &MidiInputPort) -> Result<String, PortInfoError> {
-        self.imp.port_name(&port.imp)
+        MidiInput::port_name(self, port)
     }
 }
 
@@ -194,6 +281,8 @@ impl<T> MidiInputConnection<T> {
     /// inspect the additional data passed to the callback (the `data`
     /// parameter of `connect`), or to reuse the `MidiInput` object,
     /// but they can be safely ignored.
+    ///
+    /// This works whether or not the port has been removed in the meantime.
     pub fn close(self) -> (MidiInput, T) {
         let (imp, data) = self.imp.close();
         (MidiInput { imp }, data)
@@ -239,13 +328,37 @@ impl MidiOutput {
     /// The resulting vector contains one object per port, which you can use to
     /// query metadata about the port or connect to it in order to send
     /// MIDI messages.
+    ///
+    /// When a [`subscribe_port_changes`](MidiOutput::subscribe_port_changes)
+    /// subscription is active, reading the ports also refreshes the port list
+    /// that changes are detected from.
     pub fn ports(&self) -> MidiOutputPorts {
-        self.imp.ports_internal()
+        self.ports_and_refresh().0
+    }
+
+    /// Reads the ports and updates the change tracker, so that changes are noticed even when
+    /// nobody subscribed.
+    fn ports_and_refresh(&self) -> (MidiOutputPorts, Vec<PortEntry>) {
+        let (ports, entries) = output_snapshot(&self.imp);
+        watch::output().observe(entries.clone());
+        (ports, entries)
     }
 
     /// Get the number of available MIDI output ports that *midir* can connect to.
     pub fn port_count(&self) -> usize {
         self.imp.port_count()
+    }
+
+    /// Subscribe to changes of the set of MIDI output ports.
+    ///
+    /// See [`MidiInput::subscribe_port_changes`] for the behavior in detail. The only
+    /// difference is that this reports output ports.
+    pub fn subscribe_port_changes<F>(&self, mut callback: F) -> PortChangeSubscription
+    where
+        F: FnMut(&[PortChange]) + Send + 'static,
+    {
+        let (_, entries) = output_snapshot(&self.imp);
+        watch::output().subscribe(entries, Box::new(move |changes| callback(changes)))
     }
 
     /// Get the name of a specified MIDI output port.
@@ -275,8 +388,14 @@ impl MidiOutput {
         port: &MidiOutputPort,
         port_name: &str,
     ) -> Result<MidiOutputConnection, ConnectError<MidiOutput>> {
+        let epoch = watch::output().epoch(&port.id());
         match self.imp.connect(&port.imp, port_name) {
-            Ok(imp) => Ok(MidiOutputConnection { imp }),
+            Ok(imp) => Ok(MidiOutputConnection {
+                imp,
+                id: port.id(),
+                epoch,
+                disconnected: false,
+            }),
             Err(imp) => {
                 let kind = imp.kind();
                 Err(ConnectError::new(
@@ -294,15 +413,15 @@ impl MidiIO for MidiOutput {
     type Port = MidiOutputPort;
 
     fn ports(&self) -> MidiOutputPorts {
-        self.imp.ports_internal()
+        MidiOutput::ports(self)
     }
 
     fn port_count(&self) -> usize {
-        self.imp.port_count()
+        MidiOutput::port_count(self)
     }
 
     fn port_name(&self, port: &MidiOutputPort) -> Result<String, PortInfoError> {
-        self.imp.port_name(&port.imp)
+        MidiOutput::port_name(self, port)
     }
 }
 
@@ -313,7 +432,12 @@ impl crate::ext::VirtualOutput for MidiOutput {
         port_name: &str,
     ) -> Result<MidiOutputConnection, ConnectError<MidiOutput>> {
         match self.imp.create_virtual(port_name) {
-            Ok(imp) => Ok(MidiOutputConnection { imp }),
+            Ok(imp) => Ok(MidiOutputConnection {
+                imp,
+                id: String::new(),
+                epoch: 0,
+                disconnected: false,
+            }),
             Err(imp) => {
                 let kind = imp.kind();
                 Err(ConnectError::new(
@@ -330,11 +454,19 @@ impl crate::ext::VirtualOutput for MidiOutput {
 /// Represents an open connection to a MIDI output port.
 pub struct MidiOutputConnection {
     imp: MidiOutputConnectionImpl,
+    /// The id of the port this connection was made to. Empty for virtual ports.
+    id: String,
+    /// The port's removal count at the time the connection was made.
+    epoch: u64,
+    /// Set once the port behind this connection is known to be gone.
+    disconnected: bool,
 }
 
 impl MidiOutputConnection {
     /// Closes the connection. The returned value allows you to
     /// reuse the `MidiOutput` object, but it can be safely ignored.
+    ///
+    /// This works whether or not the port has been removed in the meantime.
     pub fn close(self) -> MidiOutput {
         MidiOutput {
             imp: self.imp.close(),
@@ -343,7 +475,16 @@ impl MidiOutputConnection {
 
     /// Send a message to the port that this output connection is connected to.
     /// The message must be a valid MIDI message (see https://www.midi.org/specifications-old/item/table-1-summary-of-midi-message).
+    ///
+    /// If the port this connection was made to has been removed, this returns
+    /// [`SendError::PortDisconnected`] and nothing is sent. A removed port does not come back
+    /// into use with this connection even if a port with the same id shows up again; make a new
+    /// connection instead. Renaming a port does not break its connections.
     pub fn send(&mut self, message: &[u8]) -> Result<(), SendError> {
+        if self.disconnected || watch::output().removed_since(&self.id, self.epoch) {
+            self.disconnected = true;
+            return Err(SendError::PortDisconnected);
+        }
         self.imp.send(message)
     }
 }

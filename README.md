@@ -44,10 +44,14 @@ The `winmidi2` feature can't be combined with `winrt`. Virtual ports aren't supp
 
 #### Ports change while your app runs
 
-midir can't tell your app when a port is added, removed or renamed. That's a gap in midir today, with every backend. Most of this was already true with WinMM, but it happens much more with Windows MIDI Services:
+Ports are not stable while your app runs. Most of this was already true with WinMM, but it happens much more with Windows MIDI Services:
 - **People can rename ports.** A port's name can change while your app is running.
 - **Ports come and go.** Bluetooth LE MIDI, Network MIDI 2.0 and other newer transports add and remove ports often. Windows keeps the WinMM port numbers in one unbroken run, so when a port goes away, the numbers after it move down. A device that's removed and comes back often gets a different number.
 - **Don't check for new ports in a tight loop.** Each full check is hard on Windows' Plug and Play system. If it runs on your UI thread and the PC has more than a few ports, your app can stop responding, and Windows will mark it as not responding.
+
+midir reports these changes with `MidiInput::subscribe_port_changes` and `MidiOutput::subscribe_port_changes`. The callback receives one batch per check, with ports that were added, removed or renamed, each with its id and current name. Ports that already exist when you subscribe are not reported as added, and each subscriber gets its own copy of every change. Dropping the returned `PortChangeSubscription` (or calling `unsubscribe`) stops delivery. Changes are noticed when the port list is read, so a subscription only sees them after something calls `ports()` (or a callback of a subscription in the other direction does). The callback never runs with an internal lock held, so it may read the port list or cancel its subscription.
+
+An open output connection also knows when its port goes away: `send` returns `SendError::PortDisconnected` instead of writing to a port that no longer exists, and it does not start working again if a port with the same id later reappears, so make a new connection in that case. A rename does not break a connection.
 
 Windows MIDI Services has a port watcher (`MidiLegacyPortDeviceWatcher`) for exactly these reasons. The `winmidi2` backend uses one behind the scenes. It keeps its own port list up to date, so `ports()`, `port_count()` and `port_name()` read that list instead of asking Plug and Play each time. The first of these calls in a process waits for the watcher's first full list. Still, call them when you need them (for example when the user opens a port menu), not on a timer.
 

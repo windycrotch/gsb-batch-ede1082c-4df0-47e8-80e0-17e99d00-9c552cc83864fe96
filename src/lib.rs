@@ -76,4 +76,10 @@ pub use errors::*;
 mod common;
 pub use common::*;
 
+mod watch;
+pub use watch::{PortChange, PortChangeHandle, PortChangeKind, PortChangeSubscription};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod port_change_tests;
+
 mod backend;

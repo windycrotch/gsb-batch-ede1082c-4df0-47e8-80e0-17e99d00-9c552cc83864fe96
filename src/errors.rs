@@ -100,6 +100,12 @@ impl<T> Error for ConnectError<T> {}
 /// An error that can occur when sending MIDI messages.
 pub enum SendError {
     InvalidData(&'static str),
+    /// The port this connection was made to has been removed.
+    ///
+    /// This is reported when the removal is known to midir, for example because the port list
+    /// was read or because the backend noticed it. The connection is not usable any more, even
+    /// if a port with the same id shows up again later; make a new connection to send again.
+    PortDisconnected,
     Other(&'static str),
 }
 
@@ -109,6 +115,7 @@ impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             SendError::InvalidData(msg) | SendError::Other(msg) => msg.fmt(f),
+            SendError::PortDisconnected => "the MIDI port was removed".fmt(f),
         }
     }
 }
