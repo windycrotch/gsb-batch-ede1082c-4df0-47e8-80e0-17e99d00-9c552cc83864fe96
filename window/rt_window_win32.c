@@ -19,10 +19,12 @@ struct rt_window_s
     HWND window;
 
     size_t width, height;
+
+    bool closed;
 };
 
 static LRESULT rt_win32_wnd_proc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
-
+static bool pump_messages(rt_window_t *window, bool blocking);
 rt_window_t *rt_window_init(const char *window_title, size_t width, size_t height)
 {
     rt_window_t *new_window = calloc(1, sizeof(rt_window_t));
@@ -37,13 +39,14 @@ rt_window_t *rt_window_init(const char *window_title, size_t width, size_t heigh
     new_window->cls.lpszClassName = "rt_wnd";
     new_window->width = width;
     new_window->height = height;
+    new_window->closed = false;
 
     // Then we should register it and get an atom which we can use to create a window later
     ATOM register_result = RegisterClassA(&new_window->cls);
 
     // Now we can create a windows with specified parameters
     new_window->window = CreateWindow(MAKEINTATOM(register_result), window_title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                      width, height, NULL, NULL, new_window->cls.hInstance, NULL);
+                                      width, height, NULL, NULL, new_window->cls.hInstance, new_window);
 
     if (NULL == new_window->window)
     {
@@ -58,22 +61,103 @@ rt_window_t *rt_window_init(const char *window_title, size_t width, size_t heigh
 
 bool rt_window_show(rt_window_t *window)
 {
+    if (NULL == window || window->closed)
+    {
+        return false;
+    }
     return ShowWindow(window->window, SW_NORMAL);
+}
+
+bool rt_window_poll(rt_window_t *window)
+{
+    if (NULL == window)
+    {
+        return false;
+    }
+
+    // Drain every already queued message so a close request is not stuck behind other
+    // pending messages while the render progress loop is running.
+    while (!window->closed)
+    {
+        MSG msg = {0};
+        if (!PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            break;
+        }
+
+        if (WM_QUIT == msg.message)
+        {
+            window->closed = true;
+            break;
+        }
+
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    return !window->closed;
 }
 
 void rt_window_process(rt_window_t *window)
 {
-    MSG msg = {0};
-    while (GetMessage(&msg, NULL, 0, 0) > 0)
+    if (NULL == window)
     {
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
+        return;
+    }
+    while (!window->closed && pump_messages(window, true))
+    {
     }
 }
 
 void rt_window_close(rt_window_t *window)
 {
+    if (NULL == window)
+    {
+        return;
+    }
 
+    if (!window->closed && NULL != window->window)
+    {
+        DestroyWindow(window->window);
+        window->closed = true;
+    }
+    window->window = NULL;
+
+    UnregisterClassA("rt_wnd", window->cls.hInstance);
+
+    free(window);
+}
+
+static bool pump_messages(rt_window_t *window, bool blocking)
+{
+    MSG msg = {0};
+
+    // In non-blocking mode only drain the messages that are already queued, so the caller
+    // (e.g. the render progress loop) never stalls waiting for user input. A zero timeout
+    // PeekMessage returns false when the queue is empty.
+    if (blocking)
+    {
+        if (GetMessage(&msg, NULL, 0, 0) <= 0)
+        {
+            window->closed = true;
+            return false;
+        }
+    }
+    else if (!PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+    {
+        return true;
+    }
+
+    if (WM_QUIT == msg.message)
+    {
+        window->closed = true;
+        return false;
+    }
+
+    TranslateMessage(&msg);
+    DispatchMessage(&msg);
+
+    return true;
 }
 
 static RGBTRIPLE* convert_colour_to_bitmap(const colour_t *image, size_t width, size_t height, size_t samples_per_pixel, BITMAPINFO *bitmap_info)
@@ -82,6 +166,7 @@ static RGBTRIPLE* convert_colour_to_bitmap(const colour_t *image, size_t width, 
 
     if (NULL == bitmap || NULL == bitmap_info)
     {
+        free(bitmap);
         return NULL;
     }
 
@@ -111,7 +196,7 @@ static RGBTRIPLE* convert_colour_to_bitmap(const colour_t *image, size_t width, 
 
 bool rt_window_display_image(rt_window_t *window, colour_t *image, size_t width, size_t height, size_t samples_per_pixel)
 {
-    if (NULL == window || NULL == image)
+    if (NULL == window || NULL == image || window->closed)
     {
         return false;
     }
@@ -124,6 +209,8 @@ bool rt_window_display_image(rt_window_t *window, colour_t *image, size_t width,
     if (NULL == pixel_data)
     {
         fprintf(stderr, "Could not convert to RGBTRIPLE\n");
+        ReleaseDC(window->window, dc);
+        return false;
     }
 
     int res = 0;
@@ -150,6 +237,17 @@ bool rt_window_display_image(rt_window_t *window, colour_t *image, size_t width,
 
 static LRESULT rt_win32_wnd_proc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    // WM_NCCREATE is the first message that carries the creation parameter, so this is
+    // where the window handle and its owner struct get associated.
+    if (WM_NCCREATE == message)
+    {
+        CREATESTRUCT *create_struct = (CREATESTRUCT *)lParam;
+        SetWindowLongPtr(hWnd, GWLP_USERDATA, (LONG_PTR)create_struct->lpCreateParams);
+        return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+
+    rt_window_t *window = (rt_window_t *)GetWindowLongPtr(hWnd, GWLP_USERDATA);
+
     // Dispatch the messages that can be received.
     switch (message)
     {
@@ -163,13 +261,17 @@ static LRESULT rt_win32_wnd_proc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
             break;
 
         case WM_CLOSE:
-            if (MessageBox(hWnd, "Really quit?", "RT Weekend", MB_OKCANCEL) == IDOK)
-            {
-                DestroyWindow(hWnd);
-            }
+            // Close immediately instead of asking for confirmation: the render loop polls
+            // this message while it is running and must be able to observe the close
+            // synchronously instead of blocking inside a modal dialog.
+            DestroyWindow(hWnd);
             break;
 
         case WM_DESTROY:
+            if (NULL != window)
+            {
+                window->closed = true;
+            }
             PostQuitMessage(0);
             return 0;
 

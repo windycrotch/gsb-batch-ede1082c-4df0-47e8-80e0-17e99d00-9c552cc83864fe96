@@ -23,6 +23,11 @@ bool rt_window_show(rt_window_t *window)
     return false;
 }
 
+bool rt_window_poll(rt_window_t *window)
+{
+    return true;
+}
+
 void rt_window_process(rt_window_t *window)
 {
 }

@@ -61,6 +61,14 @@ int rt_sync_get_number_of_cores(void)
     return system_info.dwNumberOfProcessors;
 }
 
+void rt_sync_sleep_ms(int milliseconds)
+{
+    if (milliseconds > 0)
+    {
+        Sleep((DWORD)milliseconds);
+    }
+}
+
 
 
 struct rt_cond_s
@@ -94,6 +102,15 @@ int rt_cond_signal(rt_cond_t *cond)
     assert(NULL != cond);
 
     WakeConditionVariable(&cond->cond);
+
+    return 0;
+}
+
+int rt_cond_broadcast(rt_cond_t *cond)
+{
+    assert(NULL != cond);
+
+    WakeAllConditionVariable(&cond->cond);
 
     return 0;
 }

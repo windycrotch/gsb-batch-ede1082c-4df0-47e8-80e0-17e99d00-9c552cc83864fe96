@@ -53,3 +53,14 @@ This project uses CMake to generate build system files. It's using presets to si
    ```
    ? ./cmake-build-release/bin/ray_tracing_one_wee --h
    ```
+
+## Tests
+
+The threading primitives have a small standalone test that checks progress accounting and
+both thread-pool shutdown paths. It is opt-in and does not affect the normal build:
+
+```bash
+? cmake --preset release-no-gui -DRT_BUILD_TESTS=ON
+? cmake --build --preset release-no-gui
+? ./cmake-build-release-no-gui/bin/test_thread_pool
+```

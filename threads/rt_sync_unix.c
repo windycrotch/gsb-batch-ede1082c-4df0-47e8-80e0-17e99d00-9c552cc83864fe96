@@ -7,13 +7,41 @@
 
 #include "rt_sync.h"
 #include <unistd.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <assert.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 int rt_sync_get_number_of_cores(void)
 {
-    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#if defined(_WIN32)
+    // MinGW builds use the pthread backend on Windows but the UCRT does not provide
+    // sysconf(_SC_NPROCESSORS_ONLN), so fall back to the Win32 API there.
+    SYSTEM_INFO system_info;
+    GetSystemInfo(&system_info);
+    return (int)system_info.dwNumberOfProcessors;
+#else
+    long number_of_cores = sysconf(_SC_NPROCESSORS_ONLN);
+    return number_of_cores > 0 ? (int)number_of_cores : 1;
+#endif
+}
+
+void rt_sync_sleep_ms(int milliseconds)
+{
+    if (milliseconds <= 0)
+    {
+        return;
+    }
+
+    struct timespec sleep_time;
+    sleep_time.tv_sec = milliseconds / 1000;
+    sleep_time.tv_nsec = (milliseconds % 1000) * 1000000L;
+
+    nanosleep(&sleep_time, NULL);
 }
 
 struct rt_mutex_s
@@ -84,6 +112,13 @@ int rt_cond_signal(rt_cond_t *cond)
     assert(NULL != cond);
 
     return pthread_cond_signal(&cond->cond);
+}
+
+int rt_cond_broadcast(rt_cond_t *cond)
+{
+    assert(NULL != cond);
+
+    return pthread_cond_broadcast(&cond->cond);
 }
 
 void rt_cond_deinit(rt_cond_t *cond)

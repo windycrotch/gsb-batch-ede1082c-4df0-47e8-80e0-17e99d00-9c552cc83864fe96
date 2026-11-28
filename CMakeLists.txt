@@ -18,7 +18,12 @@ endif ()
 set(THREADING_IMPLEMENTATION "None")
 
 find_package(Threads REQUIRED)
-if (CMAKE_USE_PTHREADS_INIT)
+# Prefer the native Windows implementation on Windows. CMake can report
+# CMAKE_USE_PTHREADS_INIT=true there (e.g. MinGW with a pthreads runtime), but the Win32
+# backend is self-contained and does not depend on platform POSIX extensions.
+if (WIN32)
+    set(THREADING_IMPLEMENTATION threads/rt_sync_win32.c threads/rt_thread_win32.c)
+elseif (CMAKE_USE_PTHREADS_INIT)
     set(THREADING_IMPLEMENTATION threads/rt_sync_unix.c threads/rt_thread_unix.c)
 elseif (CMAKE_USE_WIN32_THREADS_INIT)
     set(THREADING_IMPLEMENTATION threads/rt_sync_win32.c threads/rt_thread_win32.c)
@@ -99,3 +104,24 @@ set_target_properties(ray_tracing_one_week
 # Define the install targets
 install(TARGETS ray_tracing_one_week RUNTIME DESTINATION bin)
 install(DIRECTORY assets DESTINATION bin)
+
+# Optional standalone tests for the threading primitives. Off by default so the normal
+# build and the command line interface are unaffected.
+option(RT_BUILD_TESTS "Build standalone tests for threading primitives" OFF)
+
+if (RT_BUILD_TESTS)
+    add_executable(test_thread_pool tests/test_thread_pool.c
+                   ${THREADING_IMPLEMENTATION} threads/rt_thread_pool.c)
+    target_compile_options(test_thread_pool PRIVATE
+                           $<$<OR:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>,$<CXX_COMPILER_ID:GNU>>: -Wall -Wextra>
+                           $<$<CXX_COMPILER_ID:MSVC>:/WX /W4>)
+    if (WIN32)
+        target_compile_definitions(test_thread_pool PRIVATE WIN32_LEAN_AND_MEAN)
+    endif ()
+    if (MSVC)
+        target_compile_options(test_thread_pool PRIVATE /experimental:c11atomics)
+    endif ()
+    target_include_directories(test_thread_pool PRIVATE ./ threads)
+    target_link_libraries(test_thread_pool PRIVATE ${EXTRA_LIBS} Threads::Threads)
+    set_target_properties(test_thread_pool PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif ()

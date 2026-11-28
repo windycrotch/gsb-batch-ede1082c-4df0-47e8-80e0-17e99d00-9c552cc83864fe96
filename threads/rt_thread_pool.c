@@ -42,20 +42,37 @@ struct rt_thread_pool_s
     rt_tp_work_item_queue_t work_queue;
     rt_cond_t *work_signal;
     rt_mutex_t *work_mutex;
+
+    // Set by the non-graceful shutdown path (and by any shutdown once the stop items
+    // have been consumed). Workers observe it under the work mutex and exit without
+    // picking up any more work. Pending work is drained by rt_tp_deinit().
+    bool aborting;
 };
 
 static void thread_func(void *params);
+static void enqueue_work_locked(rt_thread_pool_t *thread_pool, rt_tp_work_type_t type, rt_thread_pool_work_t work,
+                               void *work_args, rt_thread_pool_work_completion_cb_t completion_cb);
 static int enqueue_work(rt_thread_pool_t *thread_pool, rt_tp_work_type_t type, rt_thread_pool_work_t work,
                         void *work_args, rt_thread_pool_work_completion_cb_t completion_cb);
+static void drain_work_queue(rt_thread_pool_t *thread_pool);
 
 rt_thread_pool_t *rt_tp_init(size_t number_of_threads)
 {
+    // A pool with zero workers could never make progress, so always provide at least
+    // one worker. This keeps the pool usable for every thread count requested by the
+    // command line.
+    if (0 == number_of_threads)
+    {
+        number_of_threads = 1;
+    }
+
     rt_thread_pool_t *result = calloc(1, sizeof(rt_thread_pool_t));
     assert(NULL != result);
 
     result->threads = calloc(number_of_threads, sizeof(rt_thread_t *));
     assert(NULL != result->threads);
     result->number_of_threads = number_of_threads;
+    result->aborting = false;
 
     result->work_signal = rt_cond_init();
     assert(NULL != result->work_signal);
@@ -65,7 +82,7 @@ rt_thread_pool_t *rt_tp_init(size_t number_of_threads)
 
     RT_QUEUE_INIT(&result->work_queue);
 
-    for (int i = 0; i < number_of_threads; ++i)
+    for (size_t i = 0; i < number_of_threads; ++i)
     {
         result->threads[i] = rt_thread_create(thread_func, result);
         assert(NULL != result->threads[i]);
@@ -76,39 +93,52 @@ rt_thread_pool_t *rt_tp_init(size_t number_of_threads)
 
 void rt_tp_deinit(rt_thread_pool_t *thread_pool, bool graceful)
 {
-    if (!graceful)
+    if (NULL == thread_pool)
     {
-        for (size_t i = 0; i < thread_pool->number_of_threads; ++i)
-        {
-            rt_thread_kill(thread_pool->threads[i]);
-        }
-        goto done;
+        return;
     }
 
-    for (size_t i = 0; i < thread_pool->number_of_threads; ++i)
+    rt_mutex_lock(thread_pool->work_mutex);
+
+    if (graceful)
     {
-        enqueue_work(thread_pool, RT_TP_WORK_TYPE_STOP, NULL, NULL, NULL);
+        // Graceful shutdown: append one stop item per worker *after* the already queued
+        // work, so every pending item is executed before the workers retire. Because the
+        // queue is FIFO, all pending work runs to completion before any stop item is seen.
+        for (size_t i = 0; i < thread_pool->number_of_threads; ++i)
+        {
+            enqueue_work_locked(thread_pool, RT_TP_WORK_TYPE_STOP, NULL, NULL, NULL);
+        }
     }
+    else
+    {
+        // Non-graceful shutdown: discard everything that has not started executing yet.
+        // Workers that are currently running a work item stop at the next checkpoint and
+        // return; workers waiting for work wake up and exit immediately.
+        thread_pool->aborting = true;
+    }
+
+    // Wake all workers, not just one: the number of idle workers is not known here and
+    // a single signal may leave some of them asleep forever, which would make join hang.
+    rt_cond_broadcast(thread_pool->work_signal);
+
+    rt_mutex_unlock(thread_pool->work_mutex);
+
     for (size_t i = 0; i < thread_pool->number_of_threads; ++i)
     {
         rt_thread_join(thread_pool->threads[i]);
     }
 
-    while (!RT_QUEUE_EMPTY(&thread_pool->work_queue))
-    {
-        rt_tp_work_item_t *item = RT_QUEUE_FIRST(&thread_pool->work_queue);
-        if (NULL != item->completion_cb)
-        {
-            item->completion_cb(1, item->work_args);
-        }
-        RT_QUEUE_DEQUEUE(&thread_pool->work_queue, next);
-        free(item);
-    }
+    // Every worker has retired, so the queue can be inspected without holding the mutex.
+    // Any item still present here was never executed (or is a stop item), which means it
+    // must not be reported as completed; the completion callback receives status != 0 so
+    // callers can free their argument without accounting for the work as done.
+    drain_work_queue(thread_pool);
 
-done:
     rt_mutex_deinit(thread_pool->work_mutex);
     rt_cond_deinit(thread_pool->work_signal);
 
+    free(thread_pool->threads);
     free(thread_pool);
 }
 
@@ -127,10 +157,18 @@ static void thread_func(void *params)
     {
         rt_mutex_lock(pool->work_mutex);
 
-        while (RT_QUEUE_EMPTY(&pool->work_queue))
+        while (RT_QUEUE_EMPTY(&pool->work_queue) && !pool->aborting)
         {
             int rc = rt_cond_wait(pool->work_signal, pool->work_mutex);
             assert(0 == rc);
+        }
+
+        // On a non-graceful shutdown the worker leaves the pending queue untouched: those
+        // items are released by rt_tp_deinit() and are never counted as completed.
+        if (pool->aborting)
+        {
+            rt_mutex_unlock(pool->work_mutex);
+            return;
         }
 
         rt_tp_work_item_t *new_work_item = RT_QUEUE_FIRST(&pool->work_queue);
@@ -148,16 +186,41 @@ static void thread_func(void *params)
             return;
         }
 
-        copy.work(copy.work_args);
-        copy.completion_cb(0, copy.work_args);
+        if (NULL != copy.work)
+        {
+            copy.work(copy.work_args);
+        }
+
+        // A work item that was actually executed always reports status 0. Work functions
+        // that had to abort early are responsible for signalling that through their own
+        // argument (see render_worker in main.c); the pool itself only distinguishes
+        // "executed" from "discarded".
+        if (NULL != copy.completion_cb)
+        {
+            copy.completion_cb(0, copy.work_args);
+        }
     }
 }
 
-static int enqueue_work(rt_thread_pool_t *thread_pool, rt_tp_work_type_t type, rt_thread_pool_work_t work,
-                        void *work_args, rt_thread_pool_work_completion_cb_t completion_cb)
+static void drain_work_queue(rt_thread_pool_t *thread_pool)
 {
-    rt_mutex_lock(thread_pool->work_mutex);
+    while (!RT_QUEUE_EMPTY(&thread_pool->work_queue))
+    {
+        rt_tp_work_item_t *item = RT_QUEUE_FIRST(&thread_pool->work_queue);
+        RT_QUEUE_DEQUEUE(&thread_pool->work_queue, next);
 
+        if (RT_TP_WORK_TYPE_STOP != item->type && NULL != item->completion_cb)
+        {
+            // status 1: the work was never executed.
+            item->completion_cb(1, item->work_args);
+        }
+        free(item);
+    }
+}
+
+static void enqueue_work_locked(rt_thread_pool_t *thread_pool, rt_tp_work_type_t type, rt_thread_pool_work_t work,
+                                void *work_args, rt_thread_pool_work_completion_cb_t completion_cb)
+{
     rt_tp_work_item_t *new_item = calloc(1, sizeof(rt_tp_work_item_t));
     assert(NULL != new_item);
 
@@ -167,6 +230,14 @@ static int enqueue_work(rt_thread_pool_t *thread_pool, rt_tp_work_type_t type, r
     new_item->work_args = work_args;
 
     RT_QUEUE_ENQUEUE(&thread_pool->work_queue, new_item, next);
+}
+
+static int enqueue_work(rt_thread_pool_t *thread_pool, rt_tp_work_type_t type, rt_thread_pool_work_t work,
+                        void *work_args, rt_thread_pool_work_completion_cb_t completion_cb)
+{
+    rt_mutex_lock(thread_pool->work_mutex);
+
+    enqueue_work_locked(thread_pool, type, work, work_args, completion_cb);
 
     rt_cond_signal(thread_pool->work_signal);
 

@@ -16,6 +16,10 @@ rt_window_t *rt_window_init(const char *window_title, size_t width, size_t heigh
 
 bool rt_window_show(rt_window_t *window);
 
+// Pumps all currently pending window events without blocking and returns false once the
+// window has been closed (by the user or by the application), true otherwise.
+bool rt_window_poll(rt_window_t *window);
+
 void rt_window_process(rt_window_t *window);
 
 void rt_window_close(rt_window_t *window);

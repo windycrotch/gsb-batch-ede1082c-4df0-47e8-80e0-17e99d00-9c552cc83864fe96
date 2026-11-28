@@ -58,14 +58,22 @@ typedef struct worker_arg_s
     struct
     {
         atomic_int *processed_chunks;
+        // Shared with the main thread. Once set, workers stop rendering at the next
+        // pixel boundary so the process can shut down without waiting for whole chunks.
+        atomic_bool *cancelled;
+        // Set by the worker only when the entire chunk was rendered. A chunk that was
+        // cut short by cancellation is freed by the completion callback but must not be
+        // counted towards the progress total.
+        bool completed;
     } progress;
 } worker_arg_t;
 
 static void render_worker(void *args);
 static void render_worker_complete(int status, void *args);
-static void render_chunk(vec3_t *image, int image_width, int image_height, long number_of_samples, int child_rays,
-                         int column_start, int width, int row_start, int height, const rt_hittable_list_t *world,
-                         const rt_skybox_t *skybox, const rt_camera_t *camera, render_fn_t render_function);
+static bool render_chunk(vec3_t *image, int image_width, int image_height, long number_of_samples,
+                         int child_rays, int column_start, int width, int row_start, int height,
+                         const rt_hittable_list_t *world, const rt_skybox_t *skybox, const rt_camera_t *camera,
+                         render_fn_t render_function, const atomic_bool *cancelled);
 
 static void show_usage(const char *program_name, int err);
 
@@ -301,12 +309,29 @@ int main(int argc, char const *argv[])
         render_function = ray_color_iterative;
     }
 
-    rt_window_t *window = rt_window_init(argv[0], image_width, image_height);
-    if (NULL == window)
+    if (number_of_threads <= 0)
     {
-        fprintf(stderr, "Fatal error: Unable to create a window\n");
-        exit(EXIT_FAILURE);
+        fprintf(stderr, "Fatal error: Value of 'threads' must be a positive number\n");
+        show_usage(argv[0], EXIT_FAILURE);
     }
+    if (image_width <= 0 || image_height <= 0)
+    {
+        fprintf(stderr, "Fatal error: Image width and height must be positive\n");
+        show_usage(argv[0], EXIT_FAILURE);
+    }
+
+    // All owned resources are declared here and released through the single cleanup
+    // path below, so every early exit (file open failure, cancellation, allocation
+    // failure) frees exactly what was allocated and never touches a NULL pointer.
+    rt_window_t *window = NULL;
+    rt_hittable_list_t *world = NULL;
+    rt_skybox_t *skybox = NULL;
+    rt_camera_t *camera = NULL;
+    vec3_t *image = NULL;
+    rt_thread_pool_t *thread_pool = NULL;
+    FILE *out_file = NULL;
+    bool out_file_owned = false;
+    int exit_code = EXIT_FAILURE;
 
     if (verbose)
     {
@@ -330,10 +355,6 @@ int main(int argc, char const *argv[])
     point3_t look_from, look_at;
     vec3_t up = point3(0, 1, 0);
     double focus_distance = 10.0, aperture = 0.0, vertical_fov = 40.0;
-
-    // World
-    rt_hittable_list_t *world = NULL;
-    rt_skybox_t *skybox = NULL;
 
     // Select a scene from a pre-defined one
     switch (scene_id)
@@ -428,32 +449,44 @@ int main(int argc, char const *argv[])
 
         case RT_SCENE_NONE:
             fprintf(stderr, "Fatal error: scene id is undefined after parsing the parameters\n");
-            return EXIT_FAILURE;
+            goto cleanup;
     }
 
-    rt_camera_t *camera =
-        rt_camera_new(look_from, look_at, up, vertical_fov, ASPECT_RATIO, aperture, focus_distance, 0.0, 1.0);
+    camera = rt_camera_new(look_from, look_at, up, vertical_fov, ASPECT_RATIO, aperture, focus_distance, 0.0, 1.0);
 
-    vec3_t *image = calloc(image_height * image_width, sizeof(vec3_t));
-    assert(NULL != image);
+    image = calloc((size_t)image_height * image_width, sizeof(vec3_t));
+    if (NULL == image)
+    {
+        fprintf(stderr, "Fatal error: Unable to allocate the image buffer\n");
+        goto cleanup;
+    }
 
-    FILE *out_file = stdout;
+    out_file = stdout;
     if (NULL != file_name)
     {
         out_file = fopen(file_name, "w");
         if (NULL == out_file)
         {
-            fprintf(stderr, "Fatal error: Unable to open file %s: %s", file_name, strerror(errno));
+            fprintf(stderr, "Fatal error: Unable to open file %s: %s\n", file_name, strerror(errno));
             goto cleanup;
         }
+        out_file_owned = true;
+    }
+
+    window = rt_window_init(argv[0], image_width, image_height);
+    if (NULL == window)
+    {
+        fprintf(stderr, "Fatal error: Unable to create a window\n");
+        goto cleanup;
     }
 
     // Prepare a thread pool
-    rt_thread_pool_t *thread_pool = rt_tp_init(number_of_threads);
-    assert(NULL != thread_pool);
-
-    rt_mutex_t *progress_mutex = rt_mutex_init();
-    assert(NULL != progress_mutex);
+    thread_pool = rt_tp_init((size_t)number_of_threads);
+    if (NULL == thread_pool)
+    {
+        fprintf(stderr, "Fatal error: Unable to create a thread pool\n");
+        goto cleanup;
+    }
 
     if (verbose)
     {
@@ -463,22 +496,33 @@ int main(int argc, char const *argv[])
 
     // Distribute workers
     atomic_int processed_chunks;
-    int last_processed_chunks = 0;
+    atomic_bool cancelled;
     atomic_init(&processed_chunks, 0);
-    int number_of_chunks = (int)ceil(image_height / (double)CHUNK_SIZE) * (int)ceil(image_width / (double)CHUNK_SIZE);
+    atomic_init(&cancelled, false);
+    int chunks_per_row = (image_width + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    int chunks_per_column = (image_height + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    int number_of_chunks = chunks_per_row * chunks_per_column;
+    if (number_of_chunks <= 0)
+    {
+        fprintf(stderr, "Fatal error: Image has no chunks to render\n");
+        goto cleanup;
+    }
 
     rt_window_show(window);
     rt_window_display_image(window, image, image_width, image_height, number_of_samples);
 
-    fprintf(stderr, "\rProgress: %d/%d chunks (%3d%%)", 0, number_of_chunks, 0);
-    fflush(stderr);
-
-    for (int i = 0; i < ceil(image_height / (double)CHUNK_SIZE); ++i)
+    bool scheduling_failed = false;
+    for (int i = 0; i < chunks_per_column; ++i)
     {
-        for (int j = 0; j < ceil(image_width / (double)CHUNK_SIZE); ++j)
+        for (int j = 0; j < chunks_per_row; ++j)
         {
-            worker_arg_t *arg = malloc(sizeof(worker_arg_t));
-            assert(NULL != arg);
+            worker_arg_t *arg = calloc(1, sizeof(worker_arg_t));
+            if (NULL == arg)
+            {
+                fprintf(stderr, "\nFatal error: Unable to allocate a worker argument\n");
+                scheduling_failed = true;
+                break;
+            }
 
             arg->scene.camera = camera;
             arg->scene.skybox = skybox;
@@ -498,40 +542,106 @@ int main(int argc, char const *argv[])
             arg->image.height = image_height;
 
             arg->progress.processed_chunks = &processed_chunks;
+            arg->progress.cancelled = &cancelled;
+            arg->progress.completed = false;
 
             rt_tp_schedule_work(thread_pool, render_worker, arg, render_worker_complete);
         }
+
+        if (scheduling_failed)
+        {
+            break;
+        }
     }
 
-    for (volatile int current_processed_chunks = processed_chunks; current_processed_chunks < number_of_chunks; current_processed_chunks = processed_chunks)
+    if (scheduling_failed)
     {
-        if (current_processed_chunks == last_processed_chunks)
-        {
-            continue;
-        }
-
-        int old_percentage = 100 * last_processed_chunks / number_of_chunks;
-        int current_percentage = 100 * current_processed_chunks / number_of_chunks;
-
-        if (current_percentage != old_percentage)
-        {
-            fprintf(stderr, "\rProgress: %d/%d chunks (%3d%%)", current_processed_chunks, number_of_chunks, current_percentage);
-            fflush(stderr);
-        }
-
-        rt_window_display_image(window, image, image_width, image_height, number_of_samples);
-
-        last_processed_chunks = current_processed_chunks;
+        // Tear down whatever was scheduled before bailing out so the queued arguments are
+        // released (their completion callbacks run with a non-zero status).
+        rt_tp_deinit(thread_pool, false);
+        thread_pool = NULL;
+        goto cleanup;
     }
 
-    // Wait until all the workers finish
-    rt_tp_deinit(thread_pool, true);
-    rt_mutex_deinit(progress_mutex);
+    int last_processed_chunks = -1;
+    bool rendering_complete = false;
+
+    // Debug-only hook: if RT_CANCEL_AFTER_MS is set to a positive number of milliseconds,
+    // act as if the window had been closed once that much wall time has elapsed. This is
+    // how the cancellation path is exercised on headless/build-only runs. It does not
+    // alter any command line argument.
+    const char *cancel_after_ms_str = getenv("RT_CANCEL_AFTER_MS");
+    long cancel_after_ms = (NULL != cancel_after_ms_str) ? strtol(cancel_after_ms_str, NULL, 10) : 0;
+    long elapsed_polls = 0;
+
+    while (true)
+    {
+        int current_processed_chunks = atomic_load(&processed_chunks);
+
+        if (current_processed_chunks != last_processed_chunks)
+        {
+            int current_percentage = 100 * current_processed_chunks / number_of_chunks;
+            fprintf(stderr, "\rProgress: %d/%d chunks (%3d%%)", current_processed_chunks, number_of_chunks,
+                    current_percentage);
+            fflush(stderr);
+
+            if (current_processed_chunks < number_of_chunks)
+            {
+                rt_window_display_image(window, image, image_width, image_height, number_of_samples);
+            }
+
+            last_processed_chunks = current_processed_chunks;
+        }
+
+        if (current_processed_chunks >= number_of_chunks)
+        {
+            rendering_complete = true;
+            break;
+        }
+
+        // Pump the window's event queue on the main thread. When the window is closed
+        // mid-render, flag the cancellation and fall through to the shutdown path. The
+        // flag is checked by every chunk at pixel granularity, so in-flight work stops
+        // promptly; the thread pool is then torn down non-gracefully.
+        bool window_open = rt_window_poll(window);
+        bool timeout_cancel = cancel_after_ms > 0 && elapsed_polls >= cancel_after_ms;
+        if (!window_open || timeout_cancel)
+        {
+            if (!window_open)
+            {
+                fprintf(stderr, "\nRendering cancelled: window was closed\n");
+            }
+            else
+            {
+                fprintf(stderr, "\nRendering cancelled: RT_CANCEL_AFTER_MS elapsed\n");
+            }
+            atomic_store(&cancelled, true);
+            break;
+        }
+
+        rt_sync_sleep_ms(1);
+        ++elapsed_polls;
+    }
+
+    // Tear the pool down before releasing anything the workers can touch. On cancellation
+    // the pool is shut down non-gracefully: workers stop at the next pixel, and pending
+    // work is discarded (its completion callback still frees the argument). On normal
+    // completion the graceful path drains all queued items and joins every worker.
+    rt_tp_deinit(thread_pool, rendering_complete);
+    thread_pool = NULL;
+
+    if (!rendering_complete)
+    {
+        fprintf(stderr, "\rProgress: %d/%d chunks (cancelled)\n", last_processed_chunks, number_of_chunks);
+        fflush(stderr);
+        exit_code = EXIT_FAILURE;
+        goto cleanup;
+    }
+
+    fprintf(stderr, "\rProgress: %d/%d chunks (100%%)\n", number_of_chunks, number_of_chunks);
 
     rt_window_display_image(window, image, image_width, image_height, number_of_samples);
     rt_window_process(window);
-
-    rt_window_close(window);
 
     if (verbose)
     {
@@ -548,17 +658,49 @@ int main(int argc, char const *argv[])
             rt_write_colour(out_file, image[j * image_width + i], number_of_samples);
         }
     }
-    fprintf(stderr, "\nDone\n");
+    if (out_file_owned)
+    {
+        fclose(out_file);
+        out_file = NULL;
+    }
+    fprintf(stderr, "Done\n");
     fflush(stderr);
 
-cleanup:
-    // Cleanup
-    rt_hittable_list_deinit(world);
-    rt_camera_delete(camera);
-    rt_skybox_delete(skybox);
-    free(image);
+    exit_code = EXIT_SUCCESS;
 
-    return EXIT_SUCCESS;
+cleanup:
+    // Stop and release the thread pool before freeing anything it may still reference.
+    // This also covers every path that bails out before the pool exists.
+    if (NULL != thread_pool)
+    {
+        rt_tp_deinit(thread_pool, false);
+    }
+
+    if (NULL != window)
+    {
+        rt_window_close(window);
+    }
+
+    if (out_file_owned && NULL != out_file)
+    {
+        fclose(out_file);
+    }
+
+    free(image);
+    if (NULL != camera)
+    {
+        rt_camera_delete(camera);
+    }
+    if (NULL != world)
+    {
+        rt_hittable_list_deinit(world);
+    }
+    if (NULL != skybox)
+    {
+        rt_skybox_delete(skybox);
+    }
+
+    return exit_code;
 }
 
 static void show_usage(const char *program_name, int err)
@@ -584,14 +726,22 @@ static void show_usage(const char *program_name, int err)
     exit(err);
 }
 
-static void render_chunk(vec3_t *image, int image_width, int image_height, long number_of_samples, int child_rays,
-                         int column_start, int width, int row_start, int height, const rt_hittable_list_t *world,
-                         const rt_skybox_t *skybox, const rt_camera_t *camera, render_fn_t render_function)
+static bool render_chunk(vec3_t *image, int image_width, int image_height, long number_of_samples,
+                         int child_rays, int column_start, int width, int row_start, int height,
+                         const rt_hittable_list_t *world, const rt_skybox_t *skybox, const rt_camera_t *camera,
+                         render_fn_t render_function, const atomic_bool *cancelled)
 {
     for (int j = row_start + height - 1; j >= row_start; --j)
     {
         for (int i = column_start; i < column_start + width; ++i)
         {
+            // Check for cancellation once per pixel: fine enough to stop promptly without
+            // adding an atomic read to the inner sample loop.
+            if (atomic_load(cancelled))
+            {
+                return false;
+            }
+
             colour_t pixel = colour(0, 0, 0);
             for (int s = 0; s < number_of_samples; ++s)
             {
@@ -604,6 +754,8 @@ static void render_chunk(vec3_t *image, int image_width, int image_height, long 
             image[j * image_width + i] = pixel;
         }
     }
+
+    return true;
 }
 
 static void render_worker(void *args)
@@ -611,17 +763,27 @@ static void render_worker(void *args)
     worker_arg_t *worker_arg = args;
     assert(NULL != worker_arg);
 
-    render_chunk(worker_arg->image.pixels, worker_arg->image.width, worker_arg->image.height,
-                 worker_arg->rendering.number_of_samples, worker_arg->rendering.child_rays, worker_arg->chunk.x_start,
-                 worker_arg->chunk.width, worker_arg->chunk.y_start, worker_arg->chunk.height, worker_arg->scene.world,
-                 worker_arg->scene.skybox, worker_arg->scene.camera, worker_arg->rendering.render_function);
+    worker_arg->progress.completed =
+        render_chunk(worker_arg->image.pixels, worker_arg->image.width, worker_arg->image.height,
+                     worker_arg->rendering.number_of_samples, worker_arg->rendering.child_rays,
+                     worker_arg->chunk.x_start, worker_arg->chunk.width, worker_arg->chunk.y_start,
+                     worker_arg->chunk.height, worker_arg->scene.world, worker_arg->scene.skybox,
+                     worker_arg->scene.camera, worker_arg->rendering.render_function, worker_arg->progress.cancelled);
 }
 
 static void render_worker_complete(int status, void *args)
 {
     worker_arg_t *worker_arg = args;
+    assert(NULL != worker_arg);
 
-    atomic_fetch_add(worker_arg->progress.processed_chunks, 1);
+    // The progress counter is incremented exactly when a chunk was fully rendered. Items
+    // that were discarded by the pool (status != 0) or cut short by cancellation were not
+    // completed and must not be counted -- otherwise the total could overshoot or the
+    // loop could wait for work that will never finish.
+    if (0 == status && worker_arg->progress.completed)
+    {
+        atomic_fetch_add(worker_arg->progress.processed_chunks, 1);
+    }
 
     free(worker_arg);
 }

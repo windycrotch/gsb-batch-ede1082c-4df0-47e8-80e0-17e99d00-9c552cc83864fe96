@@ -16,10 +16,13 @@ struct rt_window_s
     Display *display;
     Window window;
     Atom window_close;
+
+    bool closed;
 };
 
 static XImage *convert_colour_to_bitmap(rt_window_t *window, const colour_t *image, size_t width, size_t height,
                                         size_t samples_per_pixel);
+static bool handle_event(rt_window_t *window, const XEvent *event);
 
 rt_window_t *rt_window_init(const char *window_title, size_t width, size_t height)
 {
@@ -51,45 +54,72 @@ rt_window_t *rt_window_init(const char *window_title, size_t width, size_t heigh
     handle->display = display;
     handle->window = window;
     handle->window_close = wm_delete;
+    handle->closed = false;
 
     return handle;
 }
 
 bool rt_window_show(rt_window_t *window)
 {
+    if (NULL == window || window->closed)
+    {
+        return false;
+    }
+
     // Showing the windows means mapping it in X11
     XMapWindow(window->display, window->window);
     XFlush(window->display);
     return false;
 }
 
+bool rt_window_poll(rt_window_t *window)
+{
+    if (NULL == window)
+    {
+        return false;
+    }
+
+    // Drain every already queued event without blocking; the render progress loop calls
+    // this repeatedly and must not wait for the user to interact with the window.
+    while (!window->closed && XPending(window->display) > 0)
+    {
+        XEvent event;
+        XNextEvent(window->display, &event);
+        handle_event(window, &event);
+    }
+
+    return !window->closed;
+}
+
 void rt_window_process(rt_window_t *window)
 {
-    XEvent event;
-    while (1)
+    if (NULL == window)
     {
+        return;
+    }
+
+    while (!window->closed)
+    {
+        XEvent event;
         XNextEvent(window->display, &event);
-        switch (event.type)
-        {
-            case Expose:
-                break;
-            case KeyPress:
-                break;
-            case ClientMessage:
-                // Handle closing the window
-                if ((Atom)event.xclient.data.l[0] == window->window_close)
-                {
-                    return;
-                }
-                break;
-        }
+        handle_event(window, &event);
     }
 }
 
 void rt_window_close(rt_window_t *window)
 {
-    XDestroyWindow(window->display, window->window);
-    XCloseDisplay(window->display);
+    if (NULL == window)
+    {
+        return;
+    }
+
+    if (NULL != window->display)
+    {
+        // The client owns the window, so destroy it even if the user already requested a
+        // close via WM_DELETE_WINDOW (that only sets the closed flag).
+        XDestroyWindow(window->display, window->window);
+        XCloseDisplay(window->display);
+    }
 
     free(window);
 }
@@ -97,7 +127,16 @@ void rt_window_close(rt_window_t *window)
 bool rt_window_display_image(rt_window_t *window, colour_t *image, size_t width, size_t height,
                              size_t samples_per_pixel)
 {
+    if (NULL == window || NULL == image || window->closed)
+    {
+        return false;
+    }
+
     XImage *bitmap = convert_colour_to_bitmap(window, image, width, height, samples_per_pixel);
+    if (NULL == bitmap)
+    {
+        return false;
+    }
 
     GC gc = XDefaultGC(window->display, XDefaultScreen(window->display));
 
@@ -109,7 +148,29 @@ bool rt_window_display_image(rt_window_t *window, colour_t *image, size_t width,
     XFlush(window->display);
     XDestroyImage(bitmap);
 
-    return false;
+    return true;
+}
+
+static bool handle_event(rt_window_t *window, const XEvent *event)
+{
+    switch (event->type)
+    {
+        case Expose:
+            break;
+        case KeyPress:
+            break;
+        case ClientMessage:
+            // Handle closing the window
+            if ((Atom)event->xclient.data.l[0] == window->window_close)
+            {
+                window->closed = true;
+            }
+            break;
+        case DestroyNotify:
+            window->closed = true;
+            break;
+    }
+    return !window->closed;
 }
 
 static XImage *convert_colour_to_bitmap(rt_window_t *window, const colour_t *image, size_t width, size_t height,
@@ -135,6 +196,11 @@ static XImage *convert_colour_to_bitmap(rt_window_t *window, const colour_t *ima
     XImage *bitmap = XCreateImage(window->display, XDefaultVisual(window->display, XDefaultScreen(window->display)),
                                   XDefaultDepth(window->display, XDefaultScreen(window->display)), ZPixmap, 0,
                                   (char *)pixel_data, width, height, 32, 0);
+
+    if (NULL == bitmap)
+    {
+        free(pixel_data);
+    }
 
     return bitmap;
 }
