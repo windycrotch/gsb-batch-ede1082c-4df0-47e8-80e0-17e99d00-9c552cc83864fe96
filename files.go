@@ -3,41 +3,79 @@ package main
 import (
 	"fmt"
 	"image"
-	"log"
+	_ "image/png"
 	"os"
+	"path/filepath"
 )
 
-func readImageFromFilePath(path string) image.Image {
-	// Load GB ROM
+// readImageFromFilePath loads a PNG screenshot from disk.
+func readImageFromFilePath(path string) (image.Image, error) {
 	infile, err := os.Open(path)
 	if err != nil {
-		// replace this with real error handling
-		log.Fatal(err)
+		return nil, fmt.Errorf("cannot open screenshot: %w", err)
 	}
+	defer infile.Close()
 
-	defer func(infile *os.File) {
-		err := infile.Close()
-		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
-		}
-	}(infile)
-
-	// Decode the image
 	imData, imType, err := image.Decode(infile)
 	if err != nil {
-		fmt.Println(err)
+		return nil, fmt.Errorf("cannot decode screenshot: %w", err)
 	}
 
-	// Make sure it's a PNG
 	if imType != "png" {
-		fmt.Println("Not a PNG")
+		return nil, fmt.Errorf("screenshot must be a PNG file, got %s", imType)
 	}
 
-	return imData
+	return imData, nil
 }
 
-func saveUniqueTiles(tiles []image.Image, tilesPerRow int, numRows int, filename string) ([]image.Image, error) {
+// validateScreenshot makes sure the screenshot has the exact Game Boy screen
+// resolution and a color model the tile converter can work with.
+func validateScreenshot(img image.Image) error {
+	bounds := img.Bounds()
+	if bounds.Dx() != gbScreenXRes || bounds.Dy() != gbScreenYRes {
+		return fmt.Errorf("screenshot must be %dx%d pixels, got %dx%d", gbScreenXRes, gbScreenYRes, bounds.Dx(), bounds.Dy())
+	}
+
+	if err := checkColor(img); err != nil {
+		return fmt.Errorf("screenshot has an unsupported color model: %w", err)
+	}
+
+	return nil
+}
+
+// ensureWritableDir verifies that the directory of outputFilename can be
+// written to, before any real output is produced.
+func ensureWritableDir(outputFilename string) error {
+	dir := filepath.Dir(outputFilename)
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("output directory is not accessible: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("output path %q is not a directory", dir)
+	}
+
+	probe, err := os.CreateTemp(dir, ".gbgraphics-probe-*")
+	if err != nil {
+		return fmt.Errorf("output directory is not writable: %w", err)
+	}
+	probeName := probe.Name()
+	if err := probe.Close(); err != nil {
+		os.Remove(probeName)
+		return fmt.Errorf("output directory is not writable: %w", err)
+	}
+	if err := os.Remove(probeName); err != nil {
+		return fmt.Errorf("output directory is not writable: %w", err)
+	}
+
+	return nil
+}
+
+// removeDuplicateTiles keeps only the first tile of every pixel-equivalence
+// class, where two tiles are equivalent if they are equal up to horizontal
+// and/or vertical flipping.
+func removeDuplicateTiles(tiles []image.Image) []image.Image {
 	uniqueTiles := []image.Image{}
 
 	for _, tile := range tiles {
@@ -54,5 +92,5 @@ func saveUniqueTiles(tiles []image.Image, tilesPerRow int, numRows int, filename
 		}
 	}
 
-	return uniqueTiles, nil
+	return uniqueTiles
 }

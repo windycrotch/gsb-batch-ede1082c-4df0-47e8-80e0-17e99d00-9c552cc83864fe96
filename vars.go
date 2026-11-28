@@ -1,7 +1,5 @@
 package main
 
-var rangeStartOffset int32
-
 const (
 	width           = 8
 	bitDepth        = 2

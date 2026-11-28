@@ -6,8 +6,7 @@ import (
 	"image/color"
 	"image/png"
 	"os"
-	"strconv"
-	"strings"
+	"path/filepath"
 )
 
 // convert2BPPToPNG converts a 2BPP tile to a PNG image
@@ -43,43 +42,47 @@ func convert2BPPToPNG(height int, tile []byte, img *image.RGBA, xPos int, yPos i
 	}
 }
 
-// convertHexToInt32 converts a hex string to an int32
-func convertHexToInt32(v string) int32 {
-	startOffsetString := v
-	// Remove the 0x prefix and keep only the actual number (as a string)
-	if !strings.Contains(startOffsetString, "0x") {
-		fmt.Println("Invalid start offset specified! Please specify a HEX value (e.g. 0x3f)")
-		os.Exit(1)
-	}
-	// Remove the 0x prefix (it's not needed anymore)
-	startOffsetString = strings.ReplaceAll(startOffsetString, "0x", "")
-	// and convert the strings (which represent a hex value) to a decimal int32
-	a, _ := strconv.ParseInt(startOffsetString, 16, 32)
-
-	return int32(a)
-}
-
+// saveToDisk writes img to outputFilename atomically: the PNG is encoded into
+// a temporary file in the same directory and renamed into place, so a failure
+// never leaves a half-written or empty PNG behind and no temporary files
+// remain after the run.
 func saveToDisk(outputFilename string, img image.Image) error {
-	f, err := os.Create(outputFilename)
+	dir := filepath.Dir(outputFilename)
+
+	tmp, err := os.CreateTemp(dir, ".gbgraphics-*.png")
 	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
+		return fmt.Errorf("failed to create temporary file: %w", err)
+	}
+	tmpName := tmp.Name()
+
+	if err := png.Encode(tmp, img); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("failed to encode image: %w", err)
 	}
 
-	defer func(f *os.File) {
-		if err := f.Close(); err != nil {
-			return
-		}
-	}(f)
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("failed to write temporary file: %w", err)
+	}
 
-	err = png.Encode(f, img)
-	if err != nil {
-		return fmt.Errorf("failed to encode image: %w", err)
+	// On Windows os.Rename cannot replace an existing file, so remove any
+	// previous output first. This also makes reruns idempotent.
+	if err := os.Remove(outputFilename); err != nil && !os.IsNotExist(err) {
+		os.Remove(tmpName)
+		return fmt.Errorf("failed to replace existing file: %w", err)
+	}
+
+	if err := os.Rename(tmpName, outputFilename); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("failed to move file into place: %w", err)
 	}
 
 	return nil
 }
 
-// Remove duplicates [][]byte
+// removeDuplicateByte removes duplicate byte slices, keeping the first
+// occurrence of each distinct sequence.
 func removeDuplicateByte(byteSlice [][]byte) [][]byte {
 	allKeys := make(map[string]bool)
 
@@ -94,15 +97,6 @@ func removeDuplicateByte(byteSlice [][]byte) [][]byte {
 	}
 
 	return list
-}
-
-func getHexCodes(tiles []image.Image) [][]byte {
-	origCodeTiles := make([][]byte, 0)
-	for _, tile := range tiles {
-		origCodeTiles = append(origCodeTiles, pngTo2BPP(tile))
-	}
-
-	return origCodeTiles
 }
 
 func compare(tile []byte, code []byte) bool {
@@ -177,16 +171,4 @@ func areImagesEquivalent(img1, img2 image.Image) bool {
 
 	flippedBoth := flipImageVertically(flippedHorizontally)
 	return areImagesEqual(flippedBoth, img2)
-}
-
-func removeDuplicateString(slice []string) []string {
-	keys := make(map[string]bool)
-	list := []string{}
-	for _, entry := range slice {
-		if _, value := keys[entry]; !value {
-			keys[entry] = true
-			list = append(list, entry)
-		}
-	}
-	return list
 }

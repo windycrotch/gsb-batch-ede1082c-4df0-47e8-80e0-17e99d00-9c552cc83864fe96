@@ -30,11 +30,13 @@ $ ./gbgraphics --img screen.png pokemon.gb
 Output:
 
 ```
-'00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00' (Found at location 0xBE) converted to 'out_0.png'
+'00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00' (Found at location 0xBE) converted to 'out_0xBE.png'
 [... omitted for brevity ...]
-'00 00 60 60 0F 0E 6D 6D 6D 6D 6D 6D 00 00 00 00' (Found at location 0x121D8) converted to 'out_97.png'
-'00 00 00 00 78 38 60 60 63 63 7B 3B 00 00 00 00' (Found at location 0x121E8) converted to 'out_98.png'
+'00 00 60 60 0F 0E 6D 6D 6D 6D 6D 6D 00 00 00 00' (Found at location 0x121D8) converted to 'out_0x121D8.png'
+'00 00 00 00 78 38 60 60 63 63 7B 3B 00 00 00 00' (Found at location 0x121E8) converted to 'out_0x121E8.png'
 ```
+
+Each output file is named after the ROM byte offset its tile was found at, so every ROM offset maps to exactly one PNG and rerunning the tool reproduces the same set of files.
 
 Screenshot (`screen.png`) used in this example, taken from my modified GoBoy emulator:
 

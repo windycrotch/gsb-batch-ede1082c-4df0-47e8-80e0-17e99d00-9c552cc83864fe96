@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"os"
 )
 
 const (
@@ -53,27 +52,12 @@ func GetPaletteColour(index byte, palette byte) (uint8, uint8, uint8) {
 	return r, g, b
 }
 
-func checkColor(imData image.Image) {
-	// Make sure it is 32-bit RGBA color, each R,G,B, A component requires 8-bits
+// checkColor makes sure the image uses 32-bit RGBA color, where each R, G, B
+// and A component requires 8 bits.
+func checkColor(imData image.Image) error {
 	if imData.ColorModel() != color.RGBAModel {
-		fmt.Println("Not RGBA")
-		fmt.Println("Color model:", imData.ColorModel())
-
-		switch imData.ColorModel() {
-		case color.RGBAModel: // 32-bit RGBA color, each R,G,B, A component requires 8-bits
-			fmt.Println("RGBA")
-		case color.GrayModel: // 8-bit grayscale
-			fmt.Println("Gray")
-		case color.NRGBAModel: // 32-bit non-alpha-premultiplied RGB color, each R,G,B component requires 8-bits
-			fmt.Println("NRGBA")
-		case imData.ColorModel(): // 32-bit non-alpha-premultiplied YCbCr color, each Y,Cb,Cr component requires 8-bits
-			fmt.Println("NYCbCrA")
-		case color.YCbCrModel: // 24-bit YCbCr color, each Y,Cb,Cr component requires 8-bits
-			fmt.Println("YCbCr")
-		default:
-			fmt.Println("Unknown")
-		}
-
-		os.Exit(1)
+		return fmt.Errorf("expected RGBA color model, got %T", imData.ColorModel())
 	}
+
+	return nil
 }
