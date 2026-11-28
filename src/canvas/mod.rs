@@ -18,6 +18,9 @@
 //! 3. Call [`EguiCanvas::run`] providing our UI function
 //! 4. Paint egui output over whatever you drew via [`EguiCanvas::paint`]
 //!
+//! When only part of the UI changed, [`EguiCanvas::paint_within`] paints just
+//! that rectangle and leaves the rest of the canvas alone.
+//!
 pub mod painter;
 pub use painter::*;
 
@@ -130,14 +133,36 @@ impl<C> EguiCanvas<C> {
     /// Paint the results of the last call to [`Self::run`]. Clear the canvas (and
     /// draw your own content) beforehand; present it afterwards.
     pub fn paint<T: RenderTarget<Context = C>>(&mut self, canvas: &mut Canvas<T>) {
+        self.paint_within(canvas, None);
+    }
+
+    /// Paint only the part of the last [`Self::run`] that falls in `damage`, a
+    /// rectangle in physical pixels (`None` paints the whole frame).
+    ///
+    /// Content outside `damage` on the canvas is left as it was, so a caller
+    /// that knows which pixels of its UI changed can repaint just those.
+    /// Texture updates that the damaged part of the frame does not need are
+    /// skipped too, and the canvas clip and blend mode are restored before
+    /// returning — see [`Painter::paint_and_update_textures_within`].
+    ///
+    /// The rect is in pixels, not points: multiply egui coordinates by
+    /// `pixels_per_point` (exposed on [`crate::EguiRunOutput`]) before building
+    /// it. Draw the unrepainted part of the frame yourself, or leave what the
+    /// previous frame painted.
+    pub fn paint_within<T: RenderTarget<Context = C>>(
+        &mut self,
+        canvas: &mut Canvas<T>,
+        damage: Option<sdl2::rect::Rect>,
+    ) {
         let pixels_per_point = self.run_output.pixels_per_point;
         let (mut textures_delta, shapes) = self.run_output.take();
         let clipped_primitives = self.ctx.tessellate(shapes, pixels_per_point);
-        if let Err(e) = self.painter.paint_and_update_textures(
+        if let Err(e) = self.painter.paint_and_update_textures_within(
             canvas,
             pixels_per_point,
             &mut textures_delta,
             clipped_primitives,
+            damage,
         ) {
             log::error!("Failed to paint: {e}");
         }

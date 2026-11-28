@@ -192,14 +192,49 @@ impl<C> Painter<C> {
         textures_delta: &mut TexturesDelta,
         paint_jobs: Vec<ClippedPrimitive>,
     ) -> Result<(), String> {
+        self.paint_and_update_textures_within(
+            canvas,
+            pixels_per_point,
+            textures_delta,
+            paint_jobs,
+            None,
+        )
+    }
+
+    /// [`Self::paint_and_update_textures`] confined to `damage` (in pixels).
+    ///
+    /// The damaged area constrains both halves of the frame:
+    /// - a texture delta that cannot be shown inside `damage` is not uploaded.
+    ///   A delta stays when the damaged part of the frame samples its texture
+    ///   (a mesh that draws inside `damage` uses it) or when its own texel rect
+    ///   meets `damage`.
+    /// - primitives are clipped as [`Self::paint_primitives_within`] does it.
+    ///
+    /// Frees are applied regardless: a texture can be dropped whatever part of
+    /// the frame changed.
+    pub fn paint_and_update_textures_within<T: RenderTarget<Context = C>>(
+        &mut self,
+        canvas: &mut Canvas<T>,
+        pixels_per_point: f32,
+        textures_delta: &mut TexturesDelta,
+        paint_jobs: Vec<ClippedPrimitive>,
+        damage: Option<Rect>,
+    ) -> Result<(), String> {
+        // Which textures the part of the frame inside `damage` samples; needed
+        // before the deltas are drained and applied.
+        let sampled = texture_ids_drawn_within(&paint_jobs, pixels_per_point, damage);
+
         // egui 0.36 batches several deltas per texture; apply them in order.
         for (id, deltas) in textures_delta.set.drain() {
+            let sampled = sampled.contains(&id);
             for delta in deltas {
-                self.set_texture(id, &delta);
+                if upload_is_wanted(damage, sampled, &delta) {
+                    self.set_texture(id, &delta);
+                }
             }
         }
 
-        self.paint_primitives(canvas, pixels_per_point, paint_jobs);
+        self.paint_primitives_within(canvas, pixels_per_point, paint_jobs, damage);
 
         for id in textures_delta.free.drain() {
             self.free_texture(&id);
@@ -223,6 +258,11 @@ impl<C> Painter<C> {
     /// edge is clipped to it. For a caller repainting the part of a frame that
     /// changed — on a software renderer the pixels are the cost, and most frames
     /// change few of them.
+    ///
+    /// The clip and blend mode the canvas arrives with are saved and put back
+    /// before returning, so a paint neither leaks its per-mesh clip to the
+    /// caller's own drawing nor leaves the renderer blending differently. A frame
+    /// that draws nothing (no mesh lands in `damage`) leaves both untouched.
     pub fn paint_primitives_within<T: RenderTarget<Context = C>>(
         &mut self,
         canvas: &mut Canvas<T>,
@@ -234,6 +274,9 @@ impl<C> Painter<C> {
         // the last run, so don't assume any clip is still applied.
         self.last_clip = None;
         self.damage = damage;
+        // What the caller had before this run: restored at the end in place of
+        // clearing to `None`, which used to drop a clip the caller had set.
+        let caller_clip = canvas.clip_rect();
         // Untextured geometry and rectangle fills blend by the renderer's mode,
         // which SDL leaves at `None` — so a half-transparent fill would overwrite
         // instead of blending. Textures carry their own mode (`create_texture`).
@@ -250,16 +293,25 @@ impl<C> Painter<C> {
                 }
             }
         }
-        // Clear the clip once, after all meshes, so content the caller draws
-        // after `paint()` isn't clipped to the last mesh's rect. Guard on
-        // `last_clip`: a frame that drew no meshes never set a clip, so leave
-        // the caller's own clip untouched.
+        // Put the caller's clip back so content they draw after `paint()` isn't
+        // held to the last mesh's rect. `last_clip` is only `Some` when a mesh
+        // passed the damage test and set a clip; when nothing was drawn the
+        // canvas still holds the caller's clip, and re-setting it would be a
+        // no-op — but skipping it keeps a frame with no in-damage mesh from
+        // touching the canvas at all.
         if self.last_clip.is_some() {
-            canvas.set_clip_rect(None);
+            canvas.set_clip_rect(caller_clip);
         }
         canvas.set_blend_mode(caller_blend);
     }
 
+    /// Replace or patch the SDL texture backing egui's `id`.
+    ///
+    /// A whole-image delta (`delta.pos` is `None`) replaces the texture, freeing
+    /// and recreating it when the new size differs. A partial delta patches an
+    /// existing texture at `pos`; against no texture, or past its edge, there is
+    /// nowhere for the patch to land, so it is dropped and logged rather than
+    /// growing a mis-sized texture or panicking.
     pub fn set_texture(&mut self, id: egui::TextureId, delta: &ImageDelta) {
         let ImageData::Color(img) = &delta.image;
         // Straight alpha, to match the vertex colours: see `into_sdl_vertex`. The
@@ -290,21 +342,54 @@ impl<C> Painter<C> {
         let pitch = (w as usize) * BYTES_PER_PIXEL;
 
         if delta.pos.is_none() {
+            // A whole-image delta replaces the texture. Reuse the existing one
+            // only if it is already the new size; otherwise drop it and create a
+            // fresh one, so the texture never carries the old dimensions while
+            // holding the new pixels.
             if let Some(tex) = self.textures.get(&id) {
                 let q = tex.query();
                 if q.width != w || q.height != h {
                     self.free_texture(&id);
                 }
             }
+            let format = self.format;
+            let tex = self
+                .textures
+                .entry(id)
+                .or_insert_with(|| create_texture(&self.texture_creator, w, h, format));
+            if let Err(e) = tex.update(None, &self.pixel_scratch, pitch) {
+                log::error!("could not upload texture {id:?}: {e}");
+            }
+            return;
         }
 
-        let format = self.format;
-        let tex = self
-            .textures
-            .entry(id)
-            .or_insert_with(|| create_texture(&self.texture_creator, w, h, format));
-        let rect = delta.pos.map(|[x, y]| Rect::new(x as i32, y as i32, w, h));
-        tex.update(rect, &self.pixel_scratch, pitch).unwrap();
+        // A patch updates part of an already-allocated texture. With none, or
+        // one too small for the patch, it has nowhere to land; dropping it
+        // beats panicking (`update` errors) or silently resizing the texture to
+        // the patch, which would misplace every other texel.
+        let Some([x, y]) = delta.pos else {
+            return;
+        };
+        let Some(tex) = self.textures.get_mut(&id) else {
+            log::warn!("dropping a patch for texture {id:?}, which was never uploaded");
+            return;
+        };
+        let q = tex.query();
+        if x as u32 + w > q.width || y as u32 + h > q.height {
+            log::warn!(
+                "dropping a {w}x{h} patch at ({x}, {y}) for {}x{} texture {id:?}: it falls outside",
+                q.width,
+                q.height
+            );
+            return;
+        }
+        let rect = Rect::new(x as i32, y as i32, w, h);
+        if let Err(e) = tex.update(rect, &self.pixel_scratch, pitch) {
+            // The rect was checked against the texture just before, so this is
+            // the renderer rejecting an otherwise well-formed upload rather than
+            // a bad offset; surface it instead of losing the patch silently.
+            log::error!("could not patch texture {id:?}: {e}");
+        }
     }
 
     #[inline]
@@ -336,10 +421,19 @@ impl<C> Painter<C> {
         let clip_rect = clip_in_pixels(clip_rect, pixels_per_point);
         // Confined to the damaged area, and dropped when it falls outside it.
         let clip_rect = match self.damage {
-            Some(damage) => match clip_rect.intersection(damage) {
-                Some(clipped) => clipped,
-                None => return,
-            },
+            Some(damage) => {
+                // A clip that meets the damage can still hold a mesh whose
+                // geometry does not (a wide panel clip over a small glyph
+                // elsewhere): test the mesh's own span too, and skip it here
+                // rather than issue calls that paint nothing inside `damage`.
+                if !mesh_meets_damage(&mesh, pixels_per_point, Some(damage)) {
+                    return;
+                }
+                match clip_rect.intersection(damage) {
+                    Some(clipped) => clipped,
+                    None => return,
+                }
+            }
             None => clip_rect,
         };
         // Adjacent meshes (e.g. all glyphs in one panel) usually share a clip;
@@ -553,6 +647,92 @@ fn clip_in_pixels(clip: egui::Rect, pixels_per_point: f32) -> sdl2::rect::Rect {
         (max.x - min.x).max(0.0) as u32,
         (max.y - min.y).max(0.0) as u32,
     )
+}
+
+/// The textures sampled by a mesh whose painted span meets `damage`, i.e. the
+/// ones this damaged run can actually show. A mesh with no vertices or indices
+/// paints nothing, so it contributes nothing even if its clip meets `damage`.
+fn texture_ids_drawn_within(
+    paint_jobs: &[ClippedPrimitive],
+    pixels_per_point: f32,
+    damage: Option<Rect>,
+) -> std::collections::HashSet<egui::TextureId> {
+    let mut ids = std::collections::HashSet::new();
+    for job in paint_jobs {
+        let Primitive::Mesh(mesh) = &job.primitive else {
+            continue;
+        };
+        if mesh.is_empty() {
+            continue;
+        }
+        if mesh_meets_damage(mesh, pixels_per_point, damage) {
+            ids.insert(mesh.texture_id);
+        }
+    }
+    ids
+}
+
+/// Whether the span `mesh` covers meets `damage`, in pixels. The span is the box
+/// around its vertices: a mesh can straddle the damage with every vertex outside
+/// it and still paint inside (a full-width background quad, say), so testing
+/// vertices for containment would drop a texture the damaged run samples. The
+/// box may over-include, which only uploads a texture that goes unused.
+fn mesh_meets_damage(mesh: &egui::Mesh, pixels_per_point: f32, damage: Option<Rect>) -> bool {
+    let Some(damage) = damage else {
+        return true;
+    };
+    let Some(first) = mesh.vertices.first() else {
+        return false;
+    };
+    let mut span = egui::Rect::from_min_max(first.pos, first.pos);
+    for v in &mesh.vertices[1..] {
+        span.extend_with(v.pos);
+    }
+    let min = (span.min * pixels_per_point).floor();
+    let max = (span.max * pixels_per_point).ceil();
+    let span = Rect::new(
+        min.x as i32,
+        min.y as i32,
+        (max.x - min.x).max(0.0) as u32,
+        (max.y - min.y).max(0.0) as u32,
+    );
+    rects_overlap(span, damage)
+}
+
+/// Whether one texture delta should be uploaded, given the run's `damage` and
+/// whether any mesh inside `damage` samples this texture.
+///
+/// With no damage every delta is wanted, so the full-frame path is unchanged.
+/// With damage, a delta stays only if the damaged part of the frame can show
+/// it: either a mesh that draws inside `damage` samples this texture (the common
+/// case for the font atlas, whose patches carry atlas texel positions unrelated
+/// to the screen), or the delta's own texel rect meets `damage` (a screen-aligned
+/// image uploaded at its on-screen position). Either signal alone is enough: an
+/// atlas patch need not meet `damage` in texels, and an image drawn inside
+/// `damage` need not sit at a texel position that does.
+fn upload_is_wanted(damage: Option<Rect>, sampled: bool, delta: &ImageDelta) -> bool {
+    let Some(damage) = damage else {
+        return true;
+    };
+    sampled || delta_meets_damage(delta, damage)
+}
+
+/// Whether an [`ImageDelta`]'s own texel rect meets `damage`. A position is in
+/// texture texels, which for a screen-aligned image equal its pixels; for an
+/// atlas patch this is a coarse filter, and `sampled` on the whole texture is
+/// what decides the atlas case.
+fn delta_meets_damage(delta: &ImageDelta, damage: Rect) -> bool {
+    let [w, h] = delta.image.size();
+    let [x, y] = delta.pos.unwrap_or([0, 0]);
+    let delta = Rect::new(x as i32, y as i32, w as u32, h as u32);
+    rects_overlap(delta, damage)
+}
+
+/// Two SDL rects share at least one pixel. `Rect::intersection` reports `None`
+/// for edge-adjacent rects too, which is what we want: an edge touch writes no
+/// pixel the other rect holds.
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x() < b.right() && b.x() < a.right() && a.y() < b.bottom() && b.y() < a.bottom()
 }
 
 /// The two triangles of an unrotated, single-colour quad, if that is what these
@@ -834,5 +1014,62 @@ mod tests {
         ] {
             assert_eq!(channel_offsets(format), None, "{format:?}");
         }
+    }
+
+    /// A delta meets the damage when the two rects share a pixel; an edge touch
+    /// does not count, since neither writes the other's pixels (A1).
+    #[test]
+    fn a_delta_meets_the_damage_only_when_it_shares_a_pixel() {
+        // Damage covers [16, 24) on both axes.
+        let damage = Rect::new(16, 16, 8, 8);
+        let at = |x: i32, y: i32| {
+            delta_meets_damage(
+                &ImageDelta::partial(
+                    [x as usize, y as usize],
+                    ImageData::Color(std::sync::Arc::new(egui::ColorImage::new(
+                        [4, 4],
+                        vec![egui::Color32::WHITE; 16],
+                    ))),
+                    egui::TextureOptions::NEAREST,
+                ),
+                damage,
+            )
+        };
+        assert!(at(16, 16), "a delta inside the damage meets it");
+        assert!(at(14, 14), "a 4x4 delta at (14, 14) straddles the damage");
+        assert!(!at(4, 4), "a delta well away from the damage does not");
+        // The delta spans [24, 28); the damage stops at 24, an edge touch.
+        assert!(!at(24, 24), "an edge touch is not an overlap");
+    }
+
+    /// `mesh_meets_damage` tests the box around a mesh, so a mesh that straddles
+    /// the damage with every vertex outside still counts (A2).
+    #[test]
+    fn a_mesh_straddling_the_damage_meets_it() {
+        let damage = Rect::new(16, 16, 4, 4);
+        let mut mesh = egui::Mesh::with_texture(egui::TextureId::Managed(0));
+        // A full-frame quad: all four corners are outside a damage rect in the
+        // middle, but the quad covers it.
+        for (x, y) in [(0.0, 0.0), (32.0, 0.0), (32.0, 32.0), (0.0, 32.0)] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(x, y),
+                uv: egui::pos2(0.5, 0.5),
+                color: egui::Color32::WHITE,
+            });
+        }
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        assert!(mesh_meets_damage(&mesh, 1.0, Some(damage)));
+        assert!(mesh_meets_damage(&mesh, 1.0, None), "no damage meets all");
+
+        let mut far = egui::Mesh::with_texture(egui::TextureId::Managed(0));
+        for (x, y) in [(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (0.0, 8.0)] {
+            far.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(x, y),
+                uv: egui::pos2(0.5, 0.5),
+                color: egui::Color32::WHITE,
+            });
+        }
+        far.indices = vec![0, 1, 2, 0, 2, 3];
+        assert!(!mesh_meets_damage(&far, 1.0, Some(damage)));
     }
 }

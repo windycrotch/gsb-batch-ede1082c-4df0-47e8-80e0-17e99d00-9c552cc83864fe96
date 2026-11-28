@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Painter::paint_and_update_textures_within` and `EguiCanvas::paint_within`
+  paint a frame confined to a damage rect (in pixels). Texture updates the
+  damaged part of the frame cannot show are skipped, so a caller repainting only
+  what changed does not pay for the whole atlas.
+
+### Changed
+
+- A canvas paint restores the caller's clip rect and blend mode before
+  returning, instead of clearing the clip to `None`. A paint that draws nothing
+  (e.g. every primitive falls outside the damage) leaves the caller's clip
+  untouched.
+
+### Fixed
+
+- The canvas backend replaces a texture when a full upload changes its size, so
+  a later partial update lands at the right offset in the new size rather than
+  patching a stale one.
+- The canvas backend drops a partial texture update that has no texture to patch,
+  or that falls outside it, instead of panicking on the error.
+
 ## [0.13.0] - 2026-11-26
 
 ### Changed

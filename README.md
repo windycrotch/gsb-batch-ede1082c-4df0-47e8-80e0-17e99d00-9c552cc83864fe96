@@ -87,6 +87,25 @@ To get started, create an [`EguiGlow`](https://docs.rs/egui-sdl2/latest/egui_sdl
 Pass SDL2 events to `on_event`, then call `run` and `paint` each frame. For event handling only, you can use
 the [`State`](https://docs.rs/egui-sdl2/latest/egui_sdl2/state/index.html) type.
 
+### Repainting only what changed
+
+On the software canvas, whole-frame repaints are the cost. When you know which
+part of the UI changed, pass a damage rect (in physical pixels) to
+`EguiCanvas::paint_within` instead of `paint`: egui draws only inside it, the
+rest of the canvas keeps what was there, and texture updates the damaged part
+does not need are skipped. The caller's clip and blend mode are restored before
+the call returns.
+
+```rust
+// Repaint the 200x80 pixel area at (40, 120), leaving the rest of the frame.
+let damage = sdl2::rect::Rect::new(40, 120, 200, 80);
+egui.run(|ctx: &egui::Context| {});
+egui.paint_within(&mut canvas, Some(damage));
+```
+
+The underlying `Painter::paint_and_update_textures_within` takes the frames it
+painted as arguments, for a caller that tessellates itself.
+
 Examples are available in the [examples/](https://github.com/mxmgorin/egui-sdl2/tree/main/examples/)
 directory. To run the `canvas` example:
 
