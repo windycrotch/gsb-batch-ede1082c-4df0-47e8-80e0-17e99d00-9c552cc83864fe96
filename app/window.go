@@ -1073,9 +1073,12 @@ func (w *Window) DrawTo(canvas widget.Canvas) bool {
 	}
 
 	// Collect dirty regions (always — for RepaintBoundary Intersects fast path).
+	// Reset also clears any full-repaint fallback from the previous frame so a
+	// fallback can never be wrongly reused; Finalize merges regions and decides
+	// the threshold-based full-window fallback for THIS frame only.
 	w.dirtyTracker.Reset()
 	w.dirtyCollector.Collect(w.root)
-	w.dirtyTracker.Optimize()
+	w.dirtyTracker.Finalize(w.viewportRect())
 
 	var drawn bool
 	switch w.renderMode {
@@ -1182,8 +1185,10 @@ func (w *Window) drawFrameworkManaged(canvas widget.Canvas) bool {
 	w.lastWasFullRepaint = false
 
 	// Full repaint on first frame, resize, theme change, SetRoot,
-	// layout change, or when too many dirty regions accumulate.
-	if w.needsFullRepaint || w.dirtyTracker.NeedsFullRepaint() {
+	// layout change, or when too many dirty regions accumulate. The tracker's
+	// Finalize already collapsed over-threshold frames into a single covering
+	// region and set its full-repaint state.
+	if w.needsFullRepaint || w.dirtyTracker.IsFullRepaint() {
 		w.drawFullRepaint(canvas)
 	} else {
 		// Level 2: Dirty-region-only repaint.
@@ -1194,6 +1199,19 @@ func (w *Window) drawFrameworkManaged(canvas widget.Canvas) bool {
 	w.needsRedraw = false
 	w.needsFullRepaint = false
 	return true
+}
+
+// viewportRect returns the whole-window rect in logical (layout) coordinates.
+// It is the viewport passed to the dirty tracker when a frame exceeds the
+// region threshold: the resulting full-repaint region always covers the
+// visible window. Returns an empty rect when the window has no size yet; in
+// that case the tracker's fallback still covers every collected region via
+// their union, so no visible damage can be lost.
+func (w *Window) viewportRect() geometry.Rect {
+	if w.windowSize.Width <= 0 || w.windowSize.Height <= 0 {
+		return geometry.Rect{}
+	}
+	return geometry.NewRect(0, 0, w.windowSize.Width, w.windowSize.Height)
 }
 
 // drawFullRepaint clears the entire canvas and redraws the full widget tree.
@@ -1822,7 +1840,9 @@ func (w *Window) CollectDirtyRegions() {
 	for _, cw := range w.OverlayContentWidgets() {
 		w.dirtyCollector.Collect(cw)
 	}
-	w.dirtyTracker.Optimize()
+	// Merge and apply the threshold fallback. Full-repaint state stays scoped
+	// to this frame because the next collection starts with Reset.
+	w.dirtyTracker.Finalize(w.viewportRect())
 }
 
 // ClearAfterPaint clears dirty flags and frame state after a paint pass.
