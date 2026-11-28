@@ -64,7 +64,7 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
     /// <summary>
     /// A viewer of a camera: its peer connection, and the tracks it was offered - null of a kind the camera has none of.
     /// </summary>
-    public sealed class WebRtcViewer
+    public sealed class WebRtcViewer : IViewerSink
     {
         public WebRtcViewer(PeerConnection connection, MediaTrack video, MediaTrack audio)
         {
@@ -79,6 +79,13 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
 
         // its place of the viewers being set up, given back once it is connected, or gone
         internal RTSPtoWebRTCProxyService.PendingSlot Slot;
+
+        /// <summary>
+        /// The generation of the video's parameter sets this viewer was last sent, so it is not sent them again
+        /// until the stream changes them: 0 until it has been sent any, which is what a viewer joining asks
+        /// for and a camera's reconnect resets.
+        /// </summary>
+        public int SetsGeneration { get; set; }
 
         /// <summary>The session's secret, of its offer: its answer and candidates are taken of it alone.</summary>
         public string Token { get; } = SessionToken.Create();
@@ -121,7 +128,7 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
         // The peers as a plain array, rebuilt whenever one is added or removed. Every RTP packet is
         //  offered to every peer, and enumerating the dictionary allocated an enumerator each time -
         //  per packet, per stream, for the life of the process.
-        private volatile WebRtcViewer[] _peers = new WebRtcViewer[0];
+        private volatile IViewerSink[] _peers = new IViewerSink[0];
 
         // Serialises rebuilding the snapshot. The dictionary is concurrent, but taking a copy of it
         //  and publishing that copy is two steps: two viewers arriving at once could both read the
@@ -132,18 +139,12 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
         private IStreamConfigurationData _videoStream = null;
         private IStreamConfigurationData _audioStream = null;
 
-        private int _lastVideoMarkerBit = 1; // initial value 1 to make sure the first connection will send sps/pps
-
         // A new RTSP session - the client reconnected - starts the camera's timestamps at a new random value
         //  (RFC 3550). Passed on as they came, on the same SSRC, the browser took its frames for old ones and
-        //  dropped them, the last picture staying. So after one, a track goes on from the last timestamp sent.
-        private int _videoRestarted, _audioRestarted;
-        private uint _videoOffset, _audioOffset, _lastVideoTimestamp, _lastAudioTimestamp;
-        private long _lastVideoAt, _lastAudioAt;
-        private byte[] _dci = null;
-        private byte[] _sps = null;
-        private byte[] _pps = null;
-        private byte[] _vps = null;
+        //  dropped them, the last picture staying. So each track has a timeline of its own, which carries it
+        //  on from the last timestamp sent across a new session (see RtpTimeline).
+        private readonly RtpTimeline _videoTimeline = new RtpTimeline();
+        private readonly RtpTimeline _audioTimeline = new RtpTimeline();
 
         // The source puts a decoding order number in front of its NAL units (sprop-max-don-diff > 0),
         //  which no browser reads, so it is taken out before the payload is forwarded.
@@ -218,7 +219,7 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
         /// </remarks>
         private string GetH264FormatParameters()
         {
-            string profileLevelId = GetProfileLevelId(_sps) ?? (_videoStream as H264StreamConfigurationData)?.ProfileLevelId ?? "42e01f";
+            string profileLevelId = GetProfileLevelId(_video.Sets.Sps) ?? (_videoStream as H264StreamConfigurationData)?.ProfileLevelId ?? "42e01f";
             return $"profile-level-id={profileLevelId.ToLowerInvariant()};level-asymmetry-allowed=1;packetization-mode=1";
         }
 
@@ -280,13 +281,13 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
             AudioCodec = audioPayloadName;
             VideoCodec = videoPayloadName;
 
-            // The parameter sets are null where the SDP does not carry them; they are then picked
-            //  up from the stream. AV1 and VP9 have none to resend, and a configuration the client
-            //  could not read is null altogether.
+            // The parameter sets the description carried are the forwarder's starting snapshot; a packet of the stream
+            //  replaces it, one set at a time, so a viewer joining before the first frame is still sent what the SDP knew
+            //  and one joining later gets whatever the stream has given since. AV1 and VP9 have none to resend, and a
+            //  configuration the client could not read is null altogether, leaving the forwarder with nothing to send.
             if (_videoStream is H264StreamConfigurationData h264)
             {
-                _sps = h264.SPS;
-                _pps = h264.PPS;
+                _video.Update(new VideoParameterSets(null, null, h264.SPS, h264.PPS));
 
                 if (h264.PacketizationMode == 2)
                 {
@@ -295,17 +296,12 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
             }
             else if (_videoStream is H265StreamConfigurationData h265)
             {
-                _vps = h265.VPS;
-                _sps = h265.SPS;
-                _pps = h265.PPS;
+                _video.Update(new VideoParameterSets(null, h265.VPS, h265.SPS, h265.PPS));
                 _stripDonl = h265.MaxDonDiff > 0;
             }
             else if (_videoStream is H266StreamConfigurationData h266)
             {
-                _dci = h266.DCI;
-                _vps = h266.VPS;
-                _sps = h266.SPS;
-                _pps = h266.PPS;
+                _video.Update(new VideoParameterSets(h266.DCI, h266.VPS, h266.SPS, h266.PPS));
                 _stripDonl = h266.MaxDonDiff > 0;
             }
 
@@ -328,27 +324,17 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
         private void Client_SetupMessageCompleted(object sender, EventArgs e)
         {
             _logger.LogInformation("The RTSP session was set up again, the stream to the viewers goes on from where it was.");
-            Interlocked.Exchange(ref _videoRestarted, 1);
-            Interlocked.Exchange(ref _audioRestarted, 1);
-        }
 
-        /// <summary>
-        /// The timestamp to send a packet of the camera's with: of its own, of an offset made after a new session, so that
-        /// the track goes on from the last timestamp sent by the time that passed - at least 20 ms, so that the next frame
-        /// is a new one, and at most 30 s, so that a machine that slept for hours does not move the stream on by hours.
-        /// </summary>
-        private static uint Continue(uint source, int clockRate, ref int restarted, ref uint offset, ref uint last, ref long lastAt)
-        {
-            long now = Stopwatch.GetTimestamp();
-            if (Interlocked.Exchange(ref restarted, 0) == 1 && lastAt != 0)
-            {
-                double elapsed = Math.Max(0.02, Math.Min(30, (double)(now - lastAt) / Stopwatch.Frequency));
-                offset = unchecked(last + (uint)Math.Round(elapsed * clockRate) - source);
-            }
+            // The new session's timestamps are unrelated to the old one's: carry both tracks on from the last
+            //  timestamp sent rather than pass the new ones through. The sound is carried too, because its
+            //  timestamps are the new session's as well, but nothing of the sets is done to it.
+            _videoTimeline.Restart();
+            _audioTimeline.Restart();
 
-            last = unchecked(source + offset);
-            lastAt = now;
-            return last;
+            // The new session may open without the parameter sets, or with ones that changed while the camera
+            //  was away: every viewer still connected is sent the sets the stream gives with its next frame.
+            //  Only the video's, never a thing of the sound's.
+            _video.Restart();
         }
 
         #region WebRTC
@@ -389,7 +375,7 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
 
         private void RebuildPeers()
         {
-            var peers = new List<WebRtcViewer>(_peerConnections.Count);
+            var peers = new List<IViewerSink>(_peerConnections.Count);
             foreach (var peer in _peerConnections)
             {
                 peers.Add(peer.Value);
@@ -508,26 +494,25 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
                     return;
                 ProxyMetrics.Received(true);
 
-                uint timestamp = Continue(e.Timestamp, VideoClockRate, ref _videoRestarted, ref _videoOffset, ref _lastVideoTimestamp, ref _lastVideoAt);
+                uint timestamp = _videoTimeline.Next(e.Timestamp, VideoClockRate);
 
                 if (VideoCodecEnum == ProxyVideoCodecs.H264) // H264 only
                 {
                     int naluType = msg[0] & 0x1F;
+                    bool keyFrame = naluType == 5 || (naluType == 28 && msg.Length > 1 && (msg[1] & 0x1F) == 5);
+                    bool parameterSet = naluType == 7 || naluType == 8;
                     if (naluType == 7) // SPS
                     {
-                        _sps = msg.ToArray();
+                        _video.Update(_video.Sets.WithSps(msg.ToArray()));
                     }
                     else if (naluType == 8) // PPS
                     {
-                        _pps = msg.ToArray();
+                        _video.Update(_video.Sets.WithPps(msg.ToArray()));
                     }
 
                     // the parameter sets of a key frame - of a single NAL unit or of its first fragment - or of a second without them:
                     //  of every frame, they were two packets more of each to each viewer, 4 of each 10 sent
-                    SendToViewers(msg, timestamp, e.IsMarker, true, _lastVideoMarkerBit == 1 && !e.IsMarker
-                        && (naluType == 5 || (naluType == 28 && msg.Length > 1 && (msg[1] & 0x1F) == 5) || Stopwatch.GetTimestamp() - _parameterSetsAt > Stopwatch.Frequency));
-
-                    _lastVideoMarkerBit = e.IsMarker ? 1 : 0;
+                    SendToViewers(msg, timestamp, e.IsMarker, true, _video.Begin(e.IsMarker, keyFrame, parameterSet));
                 }
                 else if (VideoCodecEnum == ProxyVideoCodecs.H265)
                 {
@@ -540,26 +525,25 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
                     }
 
                     int naluType = (msg[0] >> 1) & 0x3F;
+                    bool keyFrame = (naluType >= 16 && naluType <= 21) || (naluType == 49 && msg.Length > 2 && (msg[2] & 0x3F) >= 16 && (msg[2] & 0x3F) <= 21);
+                    bool parameterSet = naluType >= 32 && naluType <= 34;
                     if (naluType == 32) // VPS
                     {
-                        _vps = msg.ToArray();
+                        _video.Update(_video.Sets.WithVps(msg.ToArray()));
                     }
                     else if (naluType == 33) // SPS
                     {
-                        _sps = msg.ToArray();
+                        _video.Update(_video.Sets.WithSps(msg.ToArray()));
                     }
                     else if (naluType == 34) // PPS
                     {
-                        _pps = msg.ToArray();
+                        _video.Update(_video.Sets.WithPps(msg.ToArray()));
                     }
 
                     // after this change: https://github.com/WebKit/WebKit/pull/15494/commits/93eb48d39b70248c062e90fceb4630a312e46b0d H265 uses now standard packetization
                     // the parameter sets of a key frame - of a single NAL unit or of its first fragment - or of a second without them:
                     //  of every frame, they were two packets more of each to each viewer, 4 of each 10 sent
-                    SendToViewers(msg, timestamp, e.IsMarker, true, _lastVideoMarkerBit == 1 && !e.IsMarker
-                        && ((naluType >= 16 && naluType <= 21) || (naluType == 49 && msg.Length > 2 && (msg[2] & 0x3F) >= 16 && (msg[2] & 0x3F) <= 21) || Stopwatch.GetTimestamp() - _parameterSetsAt > Stopwatch.Frequency));
-
-                    _lastVideoMarkerBit = e.IsMarker ? 1 : 0;
+                    SendToViewers(msg, timestamp, e.IsMarker, true, _video.Begin(e.IsMarker, keyFrame, parameterSet));
                 }
                 // as of 8/10/2025 H266 does not seem to be supported by any web browser
                 else if(VideoCodecEnum == ProxyVideoCodecs.H266)
@@ -573,36 +557,34 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
                     }
 
                     int naluType = (msg[1] & 0xF8) >> 3;
+                    bool keyFrame = (naluType >= 7 && naluType <= 10) || (naluType == 29 && msg.Length > 2 && (msg[2] & 0x1F) >= 7 && (msg[2] & 0x1F) <= 10);
+                    bool parameterSet = naluType >= 13 && naluType <= 16;
                     if (naluType == 13) // DCI
                     {
-                        _dci = msg.ToArray();
+                        _video.Update(_video.Sets.WithDci(msg.ToArray()));
                     }
                     else if (naluType == 14) // VPS
                     {
-                        _vps = msg.ToArray();
+                        _video.Update(_video.Sets.WithVps(msg.ToArray()));
                     }
                     else if (naluType == 15) // SPS
                     {
-                        _sps = msg.ToArray();
+                        _video.Update(_video.Sets.WithSps(msg.ToArray()));
                     }
                     else if (naluType == 16) // PPS
                     {
-                        _pps = msg.ToArray();
+                        _video.Update(_video.Sets.WithPps(msg.ToArray()));
                     }
 
                     // the parameter sets of a key frame - of a single NAL unit or of its first fragment - or of a second without them:
                     //  of every frame, they were two packets more of each to each viewer, 4 of each 10 sent
-                    SendToViewers(msg, timestamp, e.IsMarker, true, _lastVideoMarkerBit == 1 && !e.IsMarker
-                        && ((naluType >= 7 && naluType <= 10) || (naluType == 29 && msg.Length > 2 && (msg[2] & 0x1F) >= 7 && (msg[2] & 0x1F) <= 10) || Stopwatch.GetTimestamp() - _parameterSetsAt > Stopwatch.Frequency));
-
-                    _lastVideoMarkerBit = e.IsMarker ? 1 : 0;
+                    SendToViewers(msg, timestamp, e.IsMarker, true, _video.Begin(e.IsMarker, keyFrame, parameterSet));
                 }
                 // what a decoder needs is in the key frames themselves, so the packets go through as they came
                 else if (VideoCodecEnum == ProxyVideoCodecs.AV1 || VideoCodecEnum == ProxyVideoCodecs.VP9)
                 {
-                    SendToViewers(msg, timestamp, e.IsMarker, true, false);
-
-                    _lastVideoMarkerBit = e.IsMarker ? 1 : 0;
+                    _video.Skip(e.IsMarker); // keeps the marker state of the stream, and sends nothing of the sets
+                    SendToViewers(msg, timestamp, e.IsMarker, true, VideoForwarder.Frame.None);
                 }
                 else
                 {
@@ -628,10 +610,10 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
                 {
                     // forward RTP to WebRTC "as is", just without the RTP header
                     ReadOnlySpan<byte> msg = e.Data.Span.Slice(e.PayloadStart); // forwarded as it is: only the parameter sets kept are copied
-                    uint timestamp = Continue(e.Timestamp, AudioFormat?.ClockRate > 0 ? AudioFormat.ClockRate : 8000, ref _audioRestarted, ref _audioOffset, ref _lastAudioTimestamp, ref _lastAudioAt);
+                    uint timestamp = _audioTimeline.Next(e.Timestamp, AudioFormat?.ClockRate > 0 ? AudioFormat.ClockRate : 8000);
 
                     // forward RTP "as is", the browser should be able to decode it because PCMA, PCMU adn Opus are defined as mandatory in the WebRTC specification
-                    SendToViewers(msg, timestamp, e.IsMarker, false, false);
+                    SendToViewers(msg, timestamp, e.IsMarker, false, VideoForwarder.Frame.None);
                 }
             }
         }
@@ -643,56 +625,47 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
         //  a second, one thread of 64 sends no more than 50 viewers' - a part of each 8 of them, 96 viewers had all of it
         private const int ParallelViewers = 8;
 
-        // when the parameter sets were last sent with a frame
-        private long _parameterSetsAt;
+        // The video's parameter sets, sent ahead of the frames they are due with - see VideoForwarder, which holds
+        //  the newest snapshot of them as the stream gives it and decides, for each access unit, to whom they go.
+        private readonly VideoForwarder _video = new VideoForwarder();
 
-        private void SendToViewers(ReadOnlySpan<byte> payload, uint timestamp, bool marker, bool video, bool withParameterSets)
+        private void SendToViewers(ReadOnlySpan<byte> payload, uint timestamp, bool marker, bool video, in VideoForwarder.Frame frame)
         {
-            if (withParameterSets)
-                _parameterSetsAt = Stopwatch.GetTimestamp();
-            WebRtcViewer[] peers = _peers;
+            IViewerSink[] peers = _peers;
             if (peers.Length < ParallelViewers)
             {
-                foreach (WebRtcViewer viewer in peers)
-                    SendTo(viewer, payload, timestamp, marker, video, withParameterSets);
+                foreach (IViewerSink viewer in peers)
+                    SendTo(viewer, payload, timestamp, marker, video, frame);
                 return;
             }
-            SendToMany(peers, payload.ToArray(), timestamp, marker, video, withParameterSets);
+            SendToMany(peers, payload.ToArray(), timestamp, marker, video, frame);
         }
 
         // of its own method: the closure of Parallel.For made of a packet of many viewers alone, not of each packet
         // (the copy of its own: the payload is of the receiver's buffer, of the receiving thread alone)
-        private void SendToMany(WebRtcViewer[] peers, byte[] copy, uint timestamp, bool marker, bool video, bool withParameterSets)
+        private void SendToMany(IViewerSink[] peers, byte[] copy, uint timestamp, bool marker, bool video, VideoForwarder.Frame frame)
         {
             int parts = Math.Min(Environment.ProcessorCount, (peers.Length + ParallelViewers - 1) / ParallelViewers);
             Parallel.For(0, parts, part =>
             {
                 for (int i = part; i < peers.Length; i += parts)
-                    SendTo(peers[i], copy, timestamp, marker, video, withParameterSets);
+                    SendTo(peers[i], copy, timestamp, marker, video, frame);
             });
         }
 
-        private void SendTo(WebRtcViewer viewer, ReadOnlySpan<byte> payload, uint timestamp, bool marker, bool video, bool withParameterSets)
+        private void SendTo(IViewerSink viewer, ReadOnlySpan<byte> payload, uint timestamp, bool marker, bool video, in VideoForwarder.Frame frame)
         {
-            if (!viewer.IsConnected)
-                return;
             if (!video)
             {
-                viewer.SendAudio(payload, timestamp, marker);
+                if (viewer.IsConnected)
+                    viewer.SendAudio(payload, timestamp, marker);
                 return;
             }
-            // WebRTC does not support sprop-parameter-sets in the SDP, so if they were delivered this way, they are sent in between
-            //  the AUs (VPS of H265 and H266, DCI of H266)
-            if (withParameterSets && _sps != null && _pps != null)
-            {
-                if (_dci != null)
-                    viewer.SendVideo(_dci, timestamp, false);
-                if (_vps != null)
-                    viewer.SendVideo(_vps, timestamp, false);
-                viewer.SendVideo(_sps, timestamp, false);
-                viewer.SendVideo(_pps, timestamp, false);
-            }
-            viewer.SendVideo(payload, timestamp, marker);
+
+            // The parameter sets and the frame go out as one call, so a viewer is never sent one without the
+            //  other; a viewer that has gone in between is skipped, and the rest are sent to regardless - the
+            //  forwarder says which of the two it was by its return, and its own failure never unwinds the send.
+            _video.SendTo(viewer, frame, payload, timestamp, marker);
         }
 
         #region AAC to Opus transcoding
@@ -984,7 +957,7 @@ namespace SharpRTSPtoWebRTC.WebRTCProxy
                     uint rtpTimestamp = _opusTimeline.Take(_opusEncoder.GetFrameSize());
 
                     // send it to all peers
-                    SendToViewers(encoded, rtpTimestamp, false, false, false);
+                    SendToViewers(encoded, rtpTimestamp, false, false, VideoForwarder.Frame.None);
                 }
             }
         }

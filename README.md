@@ -8,6 +8,7 @@ any video transcoding which makes it lightweight and portable. It does support a
 - Re-stream H264/H265/AV1/VP9 RTSP from any source to the web browser
 - Stream aggregation - there is only a single session in between the gateway and the RTSP source, no matter how many users are watching the stream
 - Transcode AAC audio to Opus with a small latency in audio
+- A camera that reconnects goes on playing for the viewers that stayed: their timestamps are carried across the new session, and the parameter sets are resent in-band - see [doc/reconnect.md](doc/reconnect.md)
 
 ![Preview](demo.gif)
 
