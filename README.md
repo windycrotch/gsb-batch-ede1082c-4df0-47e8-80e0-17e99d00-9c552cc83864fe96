@@ -68,7 +68,7 @@ import "github.com/gogpu/gputypes"
 Based on [WebGPU spec](https://www.w3.org/TR/webgpu/) and [wgpu-types](https://docs.rs/wgpu-types):
 
 ### Texture & Sampler
-- `TextureFormat`: every WebGPU format, including BC, ETC2/EAC and ASTC compressed, with the format helpers of Rust wgpu-types (`BlockDimensions`, `IsCompressed`, `BlockCopySize`, `BlockCopySizeAspect`, `SampleType`, `Components`, `RemoveSrgbSuffix`, `AddSrgbSuffix`)
+- `TextureFormat`: every WebGPU format, including BC, ETC2/EAC and ASTC compressed, with the format helpers of Rust wgpu-types (`BlockDimensions`, `IsCompressed`, `BlockCopySize`, `BlockCopySizeAspect`, `SampleType`, `Components`, `RemoveSrgbSuffix`, `AddSrgbSuffix`) and the unified `Capability(viewFormat, aspect, usage, features)` query that returns a `FormatCapability` verdict with a typed `FormatUnavailableReason` for unknown formats, incompatible views/aspects, missing adapter features and unsupported usages
 - `TextureUsage`, `TextureDimension`, `TextureViewDimension`, `TextureAspect`
 - `TextureDescriptor`, `TextureViewDescriptor`, `TextureSampleType`
 - `AddressMode`, `FilterMode`, `MipmapFilterMode`, `CompareFunction`

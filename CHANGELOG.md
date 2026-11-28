@@ -2,6 +2,31 @@
 
 All notable changes to gputypes will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **`TextureFormat.Capability(viewFormat, aspect, usage, features)`** — one unified entry point for the
+  question "can a texture of this format be created with this usage and viewed as this format on this adapter?",
+  replacing the hand-assembled calls to `BlockDimensions`, `BlockCopySize(Aspect)`, `IsCompressed`, `IsSrgb`,
+  `SampleType`, `ComponentsWithAspect` and the depth/stencil predicates that callers had to combine themselves.
+  It returns a `FormatCapability` verdict (`Available` plus `Reason`, the block size/dimensions, per-aspect
+  copy size and sample type, component count, allowed usages and required feature) and classifies every
+  unavailable result through the new `FormatUnavailableReason` enum so callers can degrade differently per cause:
+  - `FormatUnavailableUnknownFormat` — `TextureFormatUndefined` or a value outside the enum, checked first;
+  - `FormatUnavailableIncompatibleView` — the view format is not the texture format or its sRGB-linear twin;
+  - `FormatUnavailableIncompatibleAspect` — a combined depth/stencil format queried on all aspects, which has no
+    single block size or sample type (single aspects still return their per-aspect facts, never a zero value);
+  - `FormatUnavailableMissingFeature` — a compressed format without its BC/ETC2/ASTC feature, or
+    `Depth32FloatStencil8` without `FeatureDepth32FloatStencil8`; non-compressed core formats never fail here;
+  - `FormatUnavailableUnsupportedUsage` — a requested usage flag outside the format's guaranteed plus
+    feature-gated usage set (including `TextureUsageNone` and unknown usage bits).
+  The check order is fixed, so a query that violates several rules reports one stable reason. The result is a
+  pure function of its arguments: there is no query-time cache or lazy state, repeated and concurrent calls
+  return identical values and queries mutate no global state. Additive: no format enum is added and no existing
+  constant value changes; every embedded fact is asserted equal to the existing helpers for every named format,
+  aspect and an empty/full feature set, and the new file has 100% statement coverage.
+
 ## [v0.9.2] - 2026-11-22
 
 ### Added

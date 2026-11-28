@@ -24,7 +24,10 @@
 //
 // Texture types: TextureFormat, TextureUsage, TextureDimension, TextureDescriptor, etc.
 // TextureFormat carries the format helpers of Rust wgpu-types (BlockDimensions,
-// BlockCopySizeAspect, SampleType, RemoveSrgbSuffix, ...).
+// BlockCopySizeAspect, SampleType, RemoveSrgbSuffix, ...) and the unified
+// TextureFormat.Capability query, which answers createTexture/createView
+// availability for a view format, aspect, usage and adapter feature set in one
+// call, classifying every unavailable result with a FormatUnavailableReason.
 //
 // Buffer types: BufferUsage, BufferDescriptor, IndexFormat, etc.
 //
