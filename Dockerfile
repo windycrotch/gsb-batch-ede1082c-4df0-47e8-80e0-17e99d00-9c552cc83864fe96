@@ -8,6 +8,7 @@ RUN go mod download
 COPY . .
 
 RUN go vet ./...
+RUN go test ./...
 RUN mkdir -m 0700 /runtime-tmp
 
 RUN CGO_ENABLED=0 GOOS=linux go build \

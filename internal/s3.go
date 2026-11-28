@@ -46,9 +46,16 @@ func DownloadFromS3(ctx context.Context, client *s3.Client, s3url, dest string) 
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	_, err = io.Copy(file, out.Body)
-	return err
+	if _, err := io.Copy(file, out.Body); err != nil {
+		file.Close()
+		os.Remove(dest)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		os.Remove(dest)
+		return err
+	}
+	return nil
 }
 
 func UploadToS3(ctx context.Context, client *s3.Client, baseURL, path, name string) (string, error) {

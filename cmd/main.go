@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -66,6 +67,9 @@ func handleProcess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
 	jobPath, cleanup, err := createJobPath()
 	if err != nil {
 		log.Println("job directory creation failed:", err)
@@ -80,37 +84,58 @@ func handleProcess(w http.ResponseWriter, r *http.Request) {
 		s3Client = internal.GetS3Client(&req.S3Config)
 	}
 
-	if err := fetchInputs(r.Context(), s3Client, req.Inputs, jobPath); err != nil {
+	if err := fetchInputs(ctx, s3Client, req.Inputs, jobPath); err != nil {
+		if r.Context().Err() != nil {
+			log.Println("request canceled while fetching inputs:", err)
+			return
+		}
 		log.Println("input fetch failed:", err)
 		internal.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := ctx.Err(); err != nil {
+		log.Println("request canceled after input fetch:", err)
+		return
+	}
 
 	if req.Output.Stream {
-		if err := runFFmpegStreaming(r.Context(), w, req, jobPath); err != nil {
-			log.Println("streaming ffmpeg execution failed:", err)
-			return
-		}
+		runFFmpegStreaming(ctx, w, req, jobPath)
 		log.Printf("job finished in %s (streamed)", time.Since(start))
 		return
 	}
 
-	if stderr, err := runFFmpeg(r.Context(), req.Commands, jobPath); err != nil {
+	if stderr, err := runFFmpeg(ctx, req.Commands, jobPath); err != nil {
+		if r.Context().Err() != nil {
+			log.Println("request canceled during ffmpeg execution:", err)
+			return
+		}
 		logFFmpegError(stderr)
 		internal.WriteConsoleError(w, http.StatusInternalServerError, err.Error(), stderr)
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		log.Println("request canceled after ffmpeg execution:", err)
 		return
 	}
 
 	if req.Output.InlineContentType != "" {
 		if err := serveFirstResult(w, r, jobPath, req); err != nil {
+			if r.Context().Err() != nil {
+				log.Println("request canceled while serving inline output:", err)
+				return
+			}
 			log.Println("inline result failed:", err)
 			internal.WriteError(w, http.StatusInternalServerError, err.Error())
 		}
 		return
 	}
 
-	results, err := collectResults(r.Context(), s3Client, req, jobPath)
+	results, err := collectResults(ctx, s3Client, req, jobPath)
 	if err != nil {
+		if r.Context().Err() != nil {
+			log.Println("request canceled while collecting results:", err)
+			return
+		}
 		log.Println("result collection failed:", err)
 		internal.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -200,8 +225,12 @@ func requestUsesS3(req api.ProcessRequest) bool {
 	return false
 }
 
+// jobRoot returns the directory under which per-request job directories are
+// created. Tests replace it to observe job-directory cleanup.
+var jobRoot = os.TempDir
+
 func createJobPath() (string, func(), error) {
-	tempRoot := os.TempDir()
+	tempRoot := jobRoot()
 	if err := os.MkdirAll(tempRoot, 0700); err != nil {
 		return "", nil, err
 	}
@@ -240,13 +269,34 @@ func fetchInputs(ctx context.Context, s3Client *s3.Client, inputs map[string]api
 	}
 	wg.Wait()
 	close(errCh)
+
+	// A sibling failure cancels the shared context, so some of the collected
+	// errors are just cancellation fallout. Prefer a genuine failure so the
+	// caller reports the real cause; fall back to the first error otherwise
+	// (for example when the client itself disconnected).
+	var first, real error
 	for err := range errCh {
-		return err
+		if first == nil {
+			first = err
+		}
+		if real == nil && !isCancellation(err) {
+			real = err
+		}
 	}
-	return nil
+	if real != nil {
+		return real
+	}
+	return first
+}
+
+func isCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func fetchInput(ctx context.Context, s3Client *s3.Client, input api.Input, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	switch {
 	case input.S3 != "":
 		return internal.DownloadFromS3(ctx, s3Client, input.S3, dst)
@@ -261,6 +311,9 @@ func fetchInput(ctx context.Context, s3Client *s3.Client, input api.Input, dst s
 
 func runFFmpeg(ctx context.Context, commands [][]string, dir string) ([]string, error) {
 	for i, args := range commands {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		start := time.Now()
 		log.Printf("ffmpeg step %d: %s", i+1, strings.Join(sanitizeArgs(args), " "))
 		stderr, err := executeFFmpeg(ctx, args, dir, nil)
@@ -278,50 +331,84 @@ func executeFFmpeg(ctx context.Context, args []string, dir string, stdout io.Wri
 	cmd.Stdout = stdout
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	cmd.WaitDelay = 3 * time.Second
+	configureFFmpegProcess(cmd)
 	err := cmd.Run()
 	return consoleLines(stderr.String()), err
 }
 
-func runFFmpegStreaming(ctx context.Context, w http.ResponseWriter, req api.ProcessRequest, dir string) error {
+func runFFmpegStreaming(ctx context.Context, w http.ResponseWriter, req api.ProcessRequest, dir string) {
 	head := req.Commands[:len(req.Commands)-1]
 	last := req.Commands[len(req.Commands)-1]
 	if stderr, err := runFFmpeg(ctx, head, dir); err != nil {
+		if ctx.Err() != nil {
+			log.Println("streaming canceled before ffmpeg produced output:", err)
+			return
+		}
 		logFFmpegError(stderr)
 		internal.WriteConsoleError(w, http.StatusInternalServerError, err.Error(), stderr)
-		return err
+		return
 	}
+	if err := ctx.Err(); err != nil {
+		log.Println("streaming canceled before ffmpeg produced output:", err)
+		return
+	}
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
 
 	w.Header().Set("Trailer", statusTrailer+", "+bytesTrailer)
 	w.Header().Set("Content-Type", req.Output.InlineContentType)
 	w.WriteHeader(http.StatusOK)
+
 	stream := &streamWriter{writer: w}
 	if flusher, ok := w.(http.Flusher); ok {
 		stream.flusher = flusher
 	}
+	stream.onWriteError = cancelStream
+
 	step := len(req.Commands)
 	start := time.Now()
 	log.Printf("ffmpeg step %d: %s", step, strings.Join(sanitizeArgs(last), " "))
-	stderr, err := executeFFmpeg(ctx, last, dir, stream)
+	stderr, err := executeFFmpeg(streamCtx, last, dir, stream)
+	if err != nil || stream.err != nil {
+		w.Header().Set(statusTrailer, "error")
+	} else {
+		w.Header().Set(statusTrailer, "ok")
+	}
 	w.Header().Set(bytesTrailer, strconv.FormatInt(stream.written, 10))
 	if err != nil {
-		w.Header().Set(statusTrailer, "error")
 		logFFmpegError(stderr)
-		return fmt.Errorf("ffmpeg failed after %d bytes: %w", stream.written, err)
+		log.Printf("ffmpeg step %d failed after %d bytes: %v", step, stream.written, err)
+		return
 	}
-	w.Header().Set(statusTrailer, "ok")
+	if stream.err != nil {
+		log.Printf("ffmpeg step %d aborted after %d bytes: response write failed: %v", step, stream.written, stream.err)
+		return
+	}
 	log.Printf("ffmpeg step %d finished in %s (%d bytes streamed)", step, time.Since(start), stream.written)
-	return nil
 }
 
 type streamWriter struct {
-	writer  io.Writer
-	flusher http.Flusher
-	written int64
+	writer       io.Writer
+	flusher      http.Flusher
+	written      int64
+	err          error
+	onWriteError func()
 }
 
 func (w *streamWriter) Write(data []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
 	n, err := w.writer.Write(data)
 	w.written += int64(n)
+	if err != nil {
+		w.err = err
+		if w.onWriteError != nil {
+			w.onWriteError()
+		}
+	}
 	if n > 0 && w.flusher != nil {
 		w.flusher.Flush()
 	}
@@ -361,6 +448,9 @@ func collectResults(ctx context.Context, s3Client *s3.Client, req api.ProcessReq
 	}
 	results := make(map[string]api.Result, len(files))
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		log.Println("collecting output:", file.Name())
 		path := filepath.Join(jobPath, file.Name())
 		result := api.Result{}
@@ -372,6 +462,9 @@ func collectResults(ctx context.Context, s3Client *s3.Client, req api.ProcessReq
 			result.URL = url
 		}
 		if req.Output.Base64 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return nil, err
@@ -405,6 +498,9 @@ func outputFiles(jobPath string, inputs map[string]api.Input) ([]os.DirEntry, er
 }
 
 func serveFirstResult(w http.ResponseWriter, r *http.Request, jobPath string, req api.ProcessRequest) error {
+	if err := r.Context().Err(); err != nil {
+		return err
+	}
 	files, err := outputFiles(jobPath, req.Inputs)
 	if err != nil {
 		return err

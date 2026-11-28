@@ -56,7 +56,9 @@ Unknown fields and multiple JSON values in one request body are rejected.
 }
 ```
 
-Independent inputs are fetched concurrently. If the client disconnects, active HTTP downloads, S3 transfers, and FFmpeg processes are canceled.
+Independent inputs are fetched concurrently. If any source fails, the remaining fetches are canceled and FFmpeg never starts.
+
+A job is bound to its request for its whole lifetime. If the client disconnects, in-progress HTTP and S3 downloads, S3 uploads, and the FFmpeg process group are canceled promptly, the job directory is removed before the handler returns, and no further external side effects are started. The job directory is removed on success, failure, and cancellation alike.
 
 ## Commands
 
@@ -144,7 +146,9 @@ The body begins as FFmpeg produces bytes and is not written to a temporary outpu
 | `X-Ffmpeg-Status` | `ok` when FFmpeg exits successfully, otherwise `error`. |
 | `X-Ffmpeg-Bytes`  | Number of media bytes written to the response.          |
 
-The initial status is `200 OK` before FFmpeg completes. A later FFmpeg failure therefore produces a truncated body with an `error` trailer rather than a different HTTP status. Clients and reverse proxies used for this mode must preserve HTTP trailers.
+The initial status is `200 OK` before FFmpeg completes. A later FFmpeg failure therefore produces a truncated body with an `error` trailer rather than a different HTTP status. The bytes already written before the failure are preserved, and `X-Ffmpeg-Bytes` always matches the number of media bytes actually written. Clients and reverse proxies used for this mode must preserve HTTP trailers.
+
+If the client disconnects mid-stream, FFmpeg is stopped and the handler does not attempt to write further bytes or emit an `ok` status; no success marker is fabricated.
 
 ## S3 configuration
 

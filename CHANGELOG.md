@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Bound every job to its originating request so that a client disconnect cancels in-progress HTTP and S3 downloads, S3 uploads, and the FFmpeg process group, and stops further external side effects.
+- Removed the job directory on every termination path, including success, failure, and cancellation, before the response finishes.
+- Preserved already-written stream output on mid-stream FFmpeg failure, kept the `X-Ffmpeg-Bytes` trailer equal to the bytes actually written, and stopped reporting a success status after the client disconnected.
+- Ensured a failed input fetch cancels the remaining concurrent fetches and prevents FFmpeg from starting.
+- Cleaned up partially written input files when an HTTP or S3 download fails or is canceled.
+
+### Added
+
+- End-to-end tests that drive `/v1/process` with a local HTTP source and a controllable fake FFmpeg binary, covering slow downloads, mid-stream failure, client disconnect, cancellation during upload, and concurrent requests.
+
 ## [1.1.0] - 2026-09-02
 
 ### Added
