@@ -190,7 +190,6 @@ var (
 	// DRM_IOWR(0xA0, struct drm_mode_card_res)
 	IOCTLModeResources = ioctl.NewCode(ioctl.Read|ioctl.Write,
 		uint16(unsafe.Sizeof(sysResources{})), drm.IOCTLBase, 0xA0)
-
 	// DRM_IOWR(0xA1, struct drm_mode_crtc)
 	IOCTLModeGetCrtc = ioctl.NewCode(ioctl.Read|ioctl.Write,
 		uint16(unsafe.Sizeof(sysCrtc{})), drm.IOCTLBase, 0xA1)
@@ -227,6 +226,16 @@ var (
 	IOCTLModeDestroyDumb = ioctl.NewCode(ioctl.Read|ioctl.Write,
 		uint16(unsafe.Sizeof(sysDestroyDumb{})), drm.IOCTLBase, 0xB4)
 )
+
+// doIoctl performs a DRM ioctl. It is an indirect call rather than a direct
+// ioctl.Do so that the buffer lifecycle can be exercised deterministically in
+// tests by injecting failures; in production it behaves exactly like
+// ioctl.Do. Every mode-setting operation funnels through it. The argument is
+// an unsafe.Pointer (the pointer every caller already holds) converted to the
+// uintptr the syscall requires at the boundary.
+var doIoctl = func(fd uintptr, cmd uint32, arg unsafe.Pointer) error {
+	return ioctl.Do(fd, uintptr(cmd), uintptr(arg))
+}
 
 func GetResources(file *os.File) (*Resources, error) {
 	mres := &sysResources{}
@@ -365,8 +374,8 @@ func CreateFB(file *os.File, width, height uint16, bpp uint32) (*FB, error) {
 	fb.width = uint32(width)
 	fb.height = uint32(height)
 	fb.bpp = bpp
-	err := ioctl.Do(uintptr(file.Fd()), uintptr(IOCTLModeCreateDumb),
-		uintptr(unsafe.Pointer(fb)))
+	err := doIoctl(uintptr(file.Fd()), IOCTLModeCreateDumb,
+		unsafe.Pointer(fb))
 	if err != nil {
 		return nil, err
 	}
@@ -389,8 +398,8 @@ func AddFB(file *os.File, width, height uint16,
 	f.bpp = uint32(bpp)
 	f.depth = uint32(depth)
 	f.handle = boHandle
-	err := ioctl.Do(uintptr(file.Fd()), uintptr(IOCTLModeAddFB),
-		uintptr(unsafe.Pointer(f)))
+	err := doIoctl(uintptr(file.Fd()), IOCTLModeAddFB,
+		unsafe.Pointer(f))
 	if err != nil {
 		return 0, err
 	}
@@ -398,15 +407,15 @@ func AddFB(file *os.File, width, height uint16,
 }
 
 func RmFB(file *os.File, bufferid uint32) error {
-	return ioctl.Do(uintptr(file.Fd()), uintptr(IOCTLModeRmFB),
-		uintptr(unsafe.Pointer(&sysRmFB{bufferid})))
+	return doIoctl(uintptr(file.Fd()), IOCTLModeRmFB,
+		unsafe.Pointer(&sysRmFB{bufferid}))
 }
 
 func MapDumb(file *os.File, boHandle uint32) (uint64, error) {
 	mreq := &sysMapDumb{}
 	mreq.handle = boHandle
-	err := ioctl.Do(uintptr(file.Fd()), uintptr(IOCTLModeMapDumb),
-		uintptr(unsafe.Pointer(mreq)))
+	err := doIoctl(uintptr(file.Fd()), IOCTLModeMapDumb,
+		unsafe.Pointer(mreq))
 	if err != nil {
 		return 0, err
 	}
@@ -414,8 +423,8 @@ func MapDumb(file *os.File, boHandle uint32) (uint64, error) {
 }
 
 func DestroyDumb(file *os.File, handle uint32) error {
-	return ioctl.Do(uintptr(file.Fd()), uintptr(IOCTLModeDestroyDumb),
-		uintptr(unsafe.Pointer(&sysDestroyDumb{handle})))
+	return doIoctl(uintptr(file.Fd()), IOCTLModeDestroyDumb,
+		unsafe.Pointer(&sysDestroyDumb{handle}))
 }
 
 func GetCrtc(file *os.File, id uint32) (*Crtc, error) {

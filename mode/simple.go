@@ -68,7 +68,7 @@ func (mset *SimpleModeset) setupDev(res *Resources, conn *Connector, dev *Modese
 
 	err := mset.findCrtc(res, conn, dev)
 	if err != nil {
-		return false, fmt.Errorf("no valid crtc for connector %u: %s", conn.ID, err.Error())
+		return false, fmt.Errorf("no valid crtc for connector %d: %s", conn.ID, err.Error())
 	}
 
 	return true, nil

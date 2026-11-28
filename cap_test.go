@@ -7,6 +7,7 @@ import (
 )
 
 func TestHasDumbBuffer(t *testing.T) {
+	skipWithoutHardware(t)
 	file, err := drm.OpenCard(0)
 	if err != nil {
 		t.Fatal(err)
@@ -24,6 +25,7 @@ func TestHasDumbBuffer(t *testing.T) {
 }
 
 func TestGetCap(t *testing.T) {
+	skipWithoutHardware(t)
 	file, err := drm.OpenCard(0)
 	if err != nil {
 		t.Fatal(err)

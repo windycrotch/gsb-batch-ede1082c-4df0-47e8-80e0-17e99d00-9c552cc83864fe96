@@ -7,7 +7,17 @@ import (
 	"github.com/NeowayLabs/drm/mode"
 )
 
+// skipWithoutHardware skips the GPU-backed tests when no DRM device is present,
+// so the suite stays green on machines without a graphics card.
+func skipWithoutHardware(t *testing.T) {
+	t.Helper()
+	if errCard != nil || cardInfo.version.Name == "" {
+		t.Skip("no DRM graphics card available")
+	}
+}
+
 func TestDRIOpen(t *testing.T) {
+	skipWithoutHardware(t)
 	file, err := drm.OpenCard(0)
 	if err != nil {
 		t.Fatal(err)
@@ -16,6 +26,7 @@ func TestDRIOpen(t *testing.T) {
 }
 
 func TestAvailableCard(t *testing.T) {
+	skipWithoutHardware(t)
 	v, err := drm.Available()
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +46,7 @@ func TestAvailableCard(t *testing.T) {
 }
 
 func TestModeRes(t *testing.T) {
+	skipWithoutHardware(t)
 	file, err := drm.OpenCard(0)
 	if err != nil {
 		t.Fatal(err)
