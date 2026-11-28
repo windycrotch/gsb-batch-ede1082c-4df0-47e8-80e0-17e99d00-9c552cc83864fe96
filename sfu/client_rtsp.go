@@ -41,6 +41,12 @@ func (r *RtspClient) stop() {
 	r.handler.Send(rtspClientStop, nil)
 }
 
+// IsAborted reports whether the RTSP client's processing loop has terminated.
+// Used by the SFU's server reconciliation to detect a fully closed connection.
+func (r *RtspClient) IsAborted() bool {
+	return r.handler.IsAborted()
+}
+
 func (r *RtspClient) run(s *Sfu) {
 	r.handler = razor.NewMessageHandler(r.logger, r.label, 16, func(what rtspClientCommand, payload *rtspClientCommandMessage) bool {
 		switch what {
@@ -69,6 +75,9 @@ func (r *RtspClient) run(s *Sfu) {
 					r.rtsplibClient = nil
 				}
 
+				// The connection failed to establish. Stay in the connecting state
+				// and retry; IsAborted() remains false so the SFU keeps the entry
+				// rather than treating the failed attempt as a running server.
 				r.handler.Timeout(rtspClientDial, nil, 5000*time.Millisecond)
 				return true
 			}
@@ -76,6 +85,9 @@ func (r *RtspClient) run(s *Sfu) {
 			u, err := base.ParseURL(r.url)
 			if err != nil {
 				log.Println("Invalid url", err)
+				// Keep retrying rather than hanging forever in the connecting state
+				// with no transport and no further scheduled work.
+				r.handler.Timeout(rtspClientDial, nil, 5000*time.Millisecond)
 				return true
 			}
 
@@ -89,6 +101,9 @@ func (r *RtspClient) run(s *Sfu) {
 			if failedCheck(err) {
 				return true
 			}
+
+			// The RTSP transport is established: report this relay as running.
+			s.notifyServerReady(r.url, r)
 
 			// Video only for now with the eufy
 			// Audio breaks things massively, and doesn't work at all
@@ -188,6 +203,10 @@ func (r *RtspClient) run(s *Sfu) {
 	r.handler.Send(rtspClientDial, nil)
 
 	r.handler.Loop(func() {
+		// The processing loop has fully stopped and any RTSP transport was closed
+		// in the stop command, so tell the SFU to drop this relay from observable
+		// state and reconcile against the intended server set.
+		s.notifyServerTerminated(r.url, r)
 	})
 }
 

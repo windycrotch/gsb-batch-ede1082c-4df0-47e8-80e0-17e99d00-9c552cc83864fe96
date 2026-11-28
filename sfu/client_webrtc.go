@@ -276,6 +276,12 @@ func (c *client) run(ws *websocket.Conn, s *Sfu) {
 			}
 
 			c.websocket = conn
+
+			// The relay transport is now connected, so the SFU may report this
+			// server as running. Only trunking clients are relay servers; ordinary
+			// websocket clients are created with a live socket already attached.
+			s.notifyServerReady(c.trunkurl, c)
+
 			go func() {
 				c.continueWebsocket(s)
 			}()
@@ -327,8 +333,14 @@ func (c *client) run(ws *websocket.Conn, s *Sfu) {
 	}
 
 	c.handler.Loop(func() {
+		// Best-effort withdrawal of every track this client contributed. The SFU
+		// also sweeps tracks by owner on client removal, so this is a redundant
+		// safety net rather than the only cleanup path; the pointer-guarded remove
+		// makes a late or duplicate message harmless.
 		for _, it := range c.incomingTracks {
-			s.removeOutgoingTracksForIncomingTrack(it.track)
+			if it.track != nil {
+				s.removeOutgoingTracksForIncomingTrack(it.track)
+			}
 		}
 
 		if ws != nil {
@@ -346,6 +358,14 @@ func (c *client) run(ws *websocket.Conn, s *Sfu) {
 		}
 		incoming = nil
 
+		// A trunking (relay) client is tracked in the SFU's server set. Now that
+		// its processing loop and transports are fully torn down, tell the SFU so
+		// the connection is removed from observable state and (if still intended)
+		// reconnected. Normal websocket watching clients are not relay servers.
+		if c.trunkurl != "" {
+			s.notifyServerTerminated(c.trunkurl, c)
+		}
+
 		c.logger.Info(c.label, "Post clean up finished")
 	})
 }
@@ -353,6 +373,13 @@ func (c *client) run(ws *websocket.Conn, s *Sfu) {
 func (c *client) stop() {
 	c.handler.CancelAll()
 	c.handler.Send(clientStop, nil)
+}
+
+// IsAborted reports whether this client's processing loop has terminated. The SFU
+// relies on this to avoid signaling a shutting-down client and to know when a
+// relay connection has genuinely closed.
+func (c *client) IsAborted() bool {
+	return c.handler.IsAborted()
 }
 
 func (c *client) pcTerminated() bool {
@@ -533,6 +560,11 @@ func (c *client) evalIncomingState(s *Sfu) {
 					}
 
 					intrack.track.relay = relay
+
+					// Record ownership so the SFU can withdraw every track this
+					// client contributes when the client disconnects, even if the
+					// client's own teardown messages never make it through.
+					intrack.track.owner = c
 
 					go c.fanoutIncoming(intrack.track, s)
 

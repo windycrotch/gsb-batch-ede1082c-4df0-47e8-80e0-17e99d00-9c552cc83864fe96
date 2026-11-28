@@ -11,6 +11,12 @@ type incomingTrack struct {
 	remote     *webrtc.TrackRemote
 	relay      *webrtc.TrackLocalStaticRTP
 	receiver   *webrtc.RTPReceiver
+
+	// owner is the client which contributes this track to the SFU. nil for
+	// tracks that have no RemoteClient owner (currently nothing, kept for safety).
+	// The SFU uses this to withdraw a client's tracks when that client leaves,
+	// rather than relying solely on best-effort messages from the client itself.
+	owner RemoteClient
 }
 
 func (it *incomingTrack) String() string {

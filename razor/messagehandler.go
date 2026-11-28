@@ -35,6 +35,16 @@ func (mh *MessageHandler[MessageQueueWhat, PayloadType]) Size() uint16 {
 	return mh.queue.CurrentSize()
 }
 
+// IsAborted reports whether the handler has been told to stop. Once true, Send
+// and Timeout refuse further work and the processing loop is draining/finished.
+// Safe to call from other goroutines (e.g. an owner checking liveness).
+func (mh *MessageHandler[MessageQueueWhat, PayloadType]) IsAborted() bool {
+	mh.lock.Enter()
+	defer mh.lock.Leave()
+
+	return mh.aborted
+}
+
 func (mh *MessageHandler[MessageQueueWhat, PayloadType]) Capacity() uint16 {
 	return mh.queue.Capacity()
 }
@@ -167,7 +177,8 @@ func (mh *MessageHandler[MessageQueueWhat, PayloadType]) Loop(oncleanup func()) 
 	go func() {
 		work := func() {
 			for {
-				if mh.aborted {
+				// Read under the lock so a concurrent Abort cannot race this check.
+				if mh.IsAborted() {
 					return
 				}
 
@@ -206,6 +217,9 @@ func (mh *MessageHandler[MessageQueueWhat, PayloadType]) Abort() {
 	mh.aborted = true
 	mh.lock.Leave()
 
+	// CancelAll takes the lock itself, so it must run outside the critical
+	// section above; reading aborted everywhere under the same lock keeps the
+	// flag race-free for concurrent senders and the processing loop.
 	mh.CancelAll()
 	mh.logger.Trace(mh.label, "Abort returned")
 }

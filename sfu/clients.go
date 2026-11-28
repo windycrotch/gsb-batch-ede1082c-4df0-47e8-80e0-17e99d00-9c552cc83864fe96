@@ -15,6 +15,11 @@ type RemoteClient interface {
 	AddOutgoingTracksForIncomingTrack(*incomingTrack)
 	RemoveOutgoingTracksForIncomingTrack(*incomingTrack)
 	RequestEvalState()
+
+	// IsAborted reports whether this client's message processing has terminated.
+	// The SFU uses it to avoid signaling or enumerating clients that are shutting
+	// down and to know when a stopping relay connection has actually closed.
+	IsAborted() bool
 }
 
 type BaseClient struct {
