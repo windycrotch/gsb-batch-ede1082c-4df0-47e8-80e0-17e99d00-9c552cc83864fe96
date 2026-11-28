@@ -132,10 +132,39 @@ Get the current status of the TTS system.
   "queue_pending": 0,
   "total_processed": 15,
   "total_failed": 0,
+  "total_cancelled": 0,
   "is_playing": false,
+  "is_paused": false,
   "recent_jobs": [...]
 }
 ```
+
+### tts_pause(), tts_resume(), tts_clear()
+
+| Tool | Description |
+|------|-------------|
+| `tts_pause` | Stop dequeuing new jobs; jobs already playing finish normally. New submissions still queue. |
+| `tts_resume` | Resume dequeuing. Each queued job runs exactly once. |
+| `tts_clear` | Cancel every queued job that has not started yet. In-flight jobs are never cancelled. |
+
+### Job lifecycle
+
+Every accepted job ends in exactly one terminal state, visible in
+`tts_status().recent_jobs[].status`:
+
+```
+pending ──► processing ──► completed
+   │            └────────► failed
+   └──────────────────────► cancelled   (tts_clear / shutdown before start)
+```
+
+- `queue_pending` counts only jobs currently in the queue; cleared or rejected
+  submissions never appear in it.
+- `total_processed`, `total_failed` and `total_cancelled` are monotonic totals
+  and are never negative.
+- After the server shuts down, `speak` returns an explicit error instead of
+  hanging or panicking, and shutting down again is a safe no-op.
+
 
 ## Automatic TTS (Deterministic)
 

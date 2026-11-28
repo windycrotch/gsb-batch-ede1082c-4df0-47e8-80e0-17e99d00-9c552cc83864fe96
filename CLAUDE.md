@@ -40,11 +40,14 @@ make install            # Installs to ~/.claude/plugins/claude-code-tts/
 │    server.go: MCP server setup, tool registration           │
 │      - speak(text, voice) → queues TTS job                  │
 │      - tts_status() → returns pool stats as JSON            │
+│      - tts_pause / tts_resume / tts_clear                   │
 │                                                             │
 │    worker.go: Worker pool (2 workers, 50-slot queue)        │
-│      - Concurrent job processing with goroutines            │
+│      - Job state machine: pending → processing →            │
+│        completed | failed | cancelled                       │
+│      - queueMu + cond serialize Submit/Clear/Stop/dequeue   │
+│      - Atomic counters for processed/failed/cancelled       │
 │      - Job history tracking (last 100 jobs)                 │
-│      - Atomic counters for processed/failed stats           │
 │                                                             │
 │  internal/tts/                                              │
 │    openai.go: OpenAI TTS API client                         │
@@ -64,6 +67,10 @@ make install            # Installs to ~/.claude/plugins/claude-code-tts/
 - **Worker Pool Pattern**: Jobs are non-blocking; `speak()` returns immediately after queuing
 - **Mutex-Protected Playback**: `audio.Player` ensures no overlapping audio
 - **Job Queue**: Channel-based with 50 slots; returns error when full
+- **Consistent Lifecycle**: A single `queueMu` guards Submit/Clear/Stop and
+  worker dequeue, so a job is either queued (clearable) or atomically claimed
+  (processing) — never both. Every accepted job reaches exactly one terminal
+  state; shutdown cancels queued jobs, rejects new submissions and is idempotent.
 - **MCP Protocol**: Uses `mcp-go` library for stdio-based communication with Claude Code
 
 ## Environment
@@ -77,3 +84,6 @@ make install            # Installs to ~/.claude/plugins/claude-code-tts/
 |------|------------|-------------|
 | `speak` | `text` (required), `voice` (optional: alloy, echo, fable, onyx, nova, shimmer) | Queue TTS job |
 | `tts_status` | none | Get queue/worker stats |
+| `tts_pause` | none | Pause dequeuing (in-flight jobs finish) |
+| `tts_resume` | none | Resume dequeuing |
+| `tts_clear` | none | Cancel queued jobs that have not started |
