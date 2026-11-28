@@ -1,5 +1,10 @@
 max-bandwidth: 10
 read-buffer: 1
+# Retry budget for a single upstream request (playlist, key or segment).
+# Once exhausted the playback session ends with an error instead of retrying
+# forever.
+max-retries: 5
+retry-delay: 1s
 
 server:
   address: 127.0.0.1

@@ -17,6 +17,7 @@ type Master struct {
 	resolution       string
 	maxBandwidth     uint32
 	variantBandwidth uint32
+	currentVariant   string
 }
 
 func NewMaster(request request.Request, maxBandwidth uint32) *Master {
@@ -48,6 +49,11 @@ func (m *Master) Get(ctx context.Context, bandwidth uint32) ([]provider.Segment,
 	return m.media.Get(ctx, bandwidth)
 }
 
+// selectVariant picks the highest-bandwidth variant that does not exceed the
+// measured stream speed or the configured maximum. When the selected variant
+// changes, the media playlist is reset so its media sequence baseline restarts
+// for the new variant instead of reusing the previous variant's high-water
+// mark.
 func (m *Master) selectVariant(streamSpeed uint32) error {
 	var targetVariant *m3u8.Variant
 	minDiff := streamSpeed
@@ -66,12 +72,22 @@ func (m *Master) selectVariant(streamSpeed uint32) error {
 		targetVariant = variant
 	}
 
+	if targetVariant == nil {
+		return fmt.Errorf("no variant with bandwidth at or below %d (max %d) found in master playlist", streamSpeed, m.maxBandwidth)
+	}
+
 	parsedURI, err := m.media.request.ResolveReference(targetVariant.URI, m.playlist.referenceURL)
 	if err != nil {
 		return fmt.Errorf("cannot resolve reference: %w", err)
 	}
 
-	m.media = m.media.WithPlaylistURL(parsedURI.String())
+	resolvedURI := parsedURI.String()
+
+	if resolvedURI != m.currentVariant {
+		m.media.Reset(resolvedURI)
+		m.currentVariant = resolvedURI
+	}
+
 	m.resolution = targetVariant.Resolution
 	m.variantBandwidth = targetVariant.Bandwidth
 

@@ -45,10 +45,34 @@ Available options for download sub-command are
 Both of the sub-commands can also control some parameters of `restreamer` library.  These commands are
 
 ```
-  -c, --config string         config file
-  -m, --max-bandwidth float   max bandwidth in mb/sec (default 10)
-  -b, --read-buffer float     read buffer in mb (default 1)
+  -c, --config string          config file
+  -m, --max-bandwidth float    max bandwidth in mb/sec (default 10)
+  -b, --read-buffer float      read buffer in mb (default 1)
+      --max-retries int        max retries per upstream HTTP request before the stream fails (default 5)
+      --retry-delay duration   delay between retries of an upstream HTTP request (default 1s)
 ```
+
+### Failure and lifecycle behaviour
+- Each upstream request (playlist, key or media segment) has a bounded retry
+  budget (`max-retries`). When a request keeps returning a transient failure
+  (5xx, 408, 429 or a transport error) the budget is exhausted and the playback
+  session ends with a logged error instead of retrying forever. Non-transient
+  failures such as 403 or 404 fail immediately.
+- A segment that declares an unsupported key method (for example `SAMPLE-AES`)
+  ends the session with an explicit error; the undecrypted payload is never
+  written to the output.
+- Within one playback session each media sequence number is written at most
+  once. When the selected variant in a master playlist changes, the media
+  sequence baseline is reset so the new variant's first usable segments are not
+  skipped and already written segments are not repeated.
+- When the client disconnects, or the `download` duration expires, the session
+  stops within a bounded time: the background fetcher exits, no further bytes
+  are appended, and the main loop returns. Cancellation also interrupts a
+  request that is mid-retry.
+- On the HTTP server entry point a failure before any media was written is
+  returned as `502 Bad Gateway`; a failure after media started aborts the
+  response so the client sees a broken connection rather than a silently
+  truncated (but apparently complete) download.
 
 ## Building restreamer
 - Install go `v1.16` or later. You can obtain the binaries for you operating from [here](https://golang.org/dl/)

@@ -19,6 +19,15 @@ func start(ctx context.Context, writer io.Writer, streamID string) error {
 		ReadBufferSize: int(viper.GetFloat64("read-buffer") * mbMultiplier),
 	}
 
+	// An explicit retry policy (for example from the config file or a test) is
+	// honoured; otherwise the library default is used.
+	if viper.IsSet("max-retries") {
+		streamer.Retry = &restream.RetryPolicy{
+			MaxRetries: viper.GetInt("max-retries"),
+			Delay:      viper.GetDuration("retry-delay"),
+		}
+	}
+
 	streams := viper.GetStringMapString("streams")
 	streamURL, ok := streams[streamID]
 	if !ok {

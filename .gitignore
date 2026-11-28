@@ -1,2 +1,7 @@
 .vscode
 dist/
+
+# e2e harness build artifacts
+testdata/e2e/restreamer-fixed
+testdata/e2e/restreamer-baseline
+testdata/e2e/*.log
