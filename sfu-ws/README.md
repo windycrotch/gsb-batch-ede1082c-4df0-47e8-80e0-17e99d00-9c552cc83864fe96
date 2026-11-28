@@ -36,13 +36,16 @@ cd example-webrtc-applications/sfu-ws
 
 ```sh
 # Run sfu-ws
-go run *.go
+go run .
 
 # Run sfu-ws with logs
-PION_LOG_INFO=sfu-ws go run *.go
+PION_LOG_INFO=sfu-ws go run .
 
 # Run sfu-ws with all logs
-PION_LOG_TRACE=all go run *.go
+PION_LOG_TRACE=all go run .
+
+# Run the tests (multi-member join/leave/answer-interleaving simulations)
+go test ./...
 ```
 
 ### Open the Web UI
