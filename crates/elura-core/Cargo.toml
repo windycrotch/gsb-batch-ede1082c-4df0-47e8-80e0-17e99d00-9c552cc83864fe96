@@ -31,7 +31,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 criterion.workspace = true
+serde.workspace = true
+tokio.workspace = true
 
 [[bench]]
 name = "protocol"

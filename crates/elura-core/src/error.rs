@@ -119,6 +119,11 @@ pub enum Error {
     Io(io::Error),
     Serialization(serde_json::Error),
     Internal(String),
+    /// A rollback failed and left the room unable to keep advancing safely.
+    ///
+    /// The pre-rollback state is retained and every subsequent tick is rejected
+    /// until the room is rebuilt, so no corrupted state is ever published.
+    RoomPoisoned(String),
 }
 
 impl Error {
@@ -179,7 +184,8 @@ impl From<&Error> for ErrorEnvelope {
             | Error::DuplicateEvent
             | Error::AlreadyProcessed
             | Error::DuplicateRoute(_)
-            | Error::Internal(_) => Self::new("INTERNAL", "internal error", false),
+            | Error::Internal(_)
+            | Error::RoomPoisoned(_) => Self::new("INTERNAL", "internal error", false),
         }
     }
 }
@@ -237,6 +243,12 @@ impl fmt::Display for Error {
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::Serialization(error) => write!(formatter, "serialization error: {error}"),
             Self::Internal(message) => write!(formatter, "internal error: {message}"),
+            Self::RoomPoisoned(message) => {
+                write!(
+                    formatter,
+                    "room is poisoned after rollback failure: {message}"
+                )
+            }
         }
     }
 }

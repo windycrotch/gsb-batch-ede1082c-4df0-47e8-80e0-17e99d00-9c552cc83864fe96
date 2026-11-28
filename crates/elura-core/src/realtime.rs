@@ -165,6 +165,9 @@ pub struct RoomStats {
     pub rollback_failures: u64,
     pub ticks_resimulated: u64,
     pub finalization_updates: u64,
+    /// Whether a rollback failure has poisoned the room. A poisoned room keeps
+    /// its pre-rollback state and refuses every further tick.
+    pub poisoned: bool,
 }
 
 #[derive(Default)]
@@ -222,6 +225,7 @@ impl<T> Ord for Scheduled<T> {
     }
 }
 
+#[derive(Clone)]
 struct TickRecord<C, S> {
     commands: Vec<Command<C>>,
     snapshot: S,
@@ -248,6 +252,7 @@ pub struct Room<S: AuthoritativeSimulation> {
     current: AtomicU64,
     finalized: AtomicU64,
     running: AtomicBool,
+    poisoned: AtomicBool,
     counters: Arc<Counters>,
     observer: Option<Arc<dyn RoomObserver<S::Command, S::Snapshot>>>,
     publisher: Option<Arc<dyn SnapshotPublisher<S::Snapshot>>>,
@@ -291,6 +296,7 @@ impl<S: AuthoritativeSimulation> Room<S> {
             current: AtomicU64::new(0),
             finalized: AtomicU64::new(0),
             running: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
             counters: Arc::new(Counters::default()),
             observer,
             publisher: None,
@@ -309,6 +315,13 @@ impl<S: AuthoritativeSimulation> Room<S> {
     }
     pub fn finalized_tick(&self) -> u64 {
         self.finalized.load(AtomicOrdering::Acquire)
+    }
+    /// Returns whether a rollback failure has poisoned the room.
+    ///
+    /// A poisoned room retains the state captured before the failed rollback and
+    /// rejects every subsequent [`Room::advance`] / [`Room::run`] tick.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(AtomicOrdering::Acquire)
     }
     pub const fn tick_rate(&self) -> u32 {
         self.config.tick_rate
@@ -369,6 +382,11 @@ impl<S: AuthoritativeSimulation> Room<S> {
         Ok(())
     }
     fn validate(&self, target: u64, command: &Command<S::Command>) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(Error::RoomPoisoned(
+                "room is poisoned after a rollback failure".into(),
+            ));
+        }
         let current = self.current_tick();
         if target == 0
             || command.player.validate().is_err()
@@ -421,14 +439,31 @@ impl<S: AuthoritativeSimulation> Room<S> {
     }
 
     async fn advance_inner(&self) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(Error::RoomPoisoned(
+                "rollback failed; room must be rebuilt before advancing".into(),
+            ));
+        }
         let mut runtime = self.runtime.lock().await;
         let mut simulation = self.simulation.lock().await;
         self.initialize(&mut runtime, &simulation).await?;
         let late = self.drain(&mut runtime);
         let current = self.current_tick();
         if let Some(from) = late {
-            self.resimulate(&mut runtime, &mut simulation, from, current)
-                .await?
+            let republished = self
+                .resimulate(&mut runtime, &mut simulation, from, current)
+                .await?;
+            // Re-emit confirmable snapshots for every overridden tick only after
+            // the whole rollback succeeded, so subscribers never observe a
+            // half-rewound intermediate snapshot as a final confirmation.
+            for number in republished {
+                let record = runtime
+                    .history
+                    .get(&number)
+                    .expect("resimulated tick retained in history");
+                self.publish_snapshot(self.tick(number), record.snapshot.clone(), record.hash)
+                    .await;
+            }
         }
         let number = current + 1;
         let tick = self.tick(number);
@@ -482,42 +517,7 @@ impl<S: AuthoritativeSimulation> Room<S> {
         self.current.store(number, AtomicOrdering::Release);
         self.counters.ticks.fetch_add(1, AtomicOrdering::Relaxed);
         if number.is_multiple_of(self.config.snapshot_interval) {
-            self.snapshots.send_replace(Some(snapshot.clone()));
-            if let Some(o) = &self.observer
-                && let Err(error) = o.snapshot(tick, &snapshot, hash).await
-            {
-                self.counters
-                    .observer_errors
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                tracing::warn!(room_id = %self.id, tick = number, %error, "Realtime snapshot observer failed");
-            }
-            if let Some(publisher) = &self.publisher {
-                let publication = publisher.publish(Snapshot {
-                    room_id: self.id.clone(),
-                    tick: number,
-                    elapsed: tick.elapsed,
-                    state: snapshot.clone(),
-                    state_hash: hash,
-                });
-                match tokio::time::timeout(self.config.publish_timeout, publication).await {
-                    Ok(Ok(())) => {
-                        self.counters
-                            .published
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    Ok(Err(error)) => {
-                        self.counters
-                            .publication_errors
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                        tracing::warn!(room_id = %self.id, tick = number, %error, "Realtime snapshot publication failed");
-                    }
-                    Err(_) => {
-                        self.counters
-                            .publication_errors
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                }
-            }
+            self.publish_snapshot(tick, snapshot, hash).await;
         }
         let through = number.saturating_sub(self.config.rollback_window_ticks);
         if through > self.finalized_tick() {
@@ -533,6 +533,50 @@ impl<S: AuthoritativeSimulation> Room<S> {
         }
         runtime.history.retain(|tick, _| *tick >= through);
         Ok(())
+    }
+
+    /// Pushes one canonical, confirmable snapshot to watch subscribers, the
+    /// snapshot observer, and the optional publisher.
+    ///
+    /// Publication failures are isolated from tick advancement and only counted.
+    async fn publish_snapshot(&self, tick: Tick, snapshot: S::Snapshot, hash: StateHash) {
+        let number = tick.number;
+        self.snapshots.send_replace(Some(snapshot.clone()));
+        if let Some(o) = &self.observer
+            && let Err(error) = o.snapshot(tick, &snapshot, hash).await
+        {
+            self.counters
+                .observer_errors
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            tracing::warn!(room_id = %self.id, tick = number, %error, "Realtime snapshot observer failed");
+        }
+        if let Some(publisher) = &self.publisher {
+            let publication = publisher.publish(Snapshot {
+                room_id: self.id.clone(),
+                tick: number,
+                elapsed: tick.elapsed,
+                state: snapshot.clone(),
+                state_hash: hash,
+            });
+            match tokio::time::timeout(self.config.publish_timeout, publication).await {
+                Ok(Ok(())) => {
+                    self.counters
+                        .published
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                Ok(Err(error)) => {
+                    self.counters
+                        .publication_errors
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                    tracing::warn!(room_id = %self.id, tick = number, %error, "Realtime snapshot publication failed");
+                }
+                Err(_) => {
+                    self.counters
+                        .publication_errors
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
+        }
     }
     async fn initialize(&self, r: &mut Runtime<S::Command, S::Snapshot>, s: &S) -> Result<()> {
         if !r.initialized {
@@ -550,6 +594,11 @@ impl<S: AuthoritativeSimulation> Room<S> {
         Ok(())
     }
     fn drain(&self, r: &mut Runtime<S::Command, S::Snapshot>) -> Option<u64> {
+        // A poisoned room is frozen until rebuilt: do not consume inputs or
+        // touch sequence/history bookkeeping on top of the retained state.
+        if self.is_poisoned() {
+            return None;
+        }
         let current = self.current_tick();
         let mut late = None;
         while let Ok(input) = r.receiver.try_recv() {
@@ -588,7 +637,84 @@ impl<S: AuthoritativeSimulation> Room<S> {
         }
         late
     }
+    /// Rewinds the simulation to the checkpoint preceding `from` and re-applies
+    /// every recorded command through `through`.
+    ///
+    /// No snapshot observer or watch subscriber is notified while the rewrite is
+    /// in flight, so intermediate states can never be mistaken for a confirmed
+    /// tick. On success the returned tick numbers (in ascending order) are the
+    /// overridden ticks whose corrected snapshots must be re-published. On any
+    /// failure the pre-rollback head state is best-effort restored, the room is
+    /// poisoned, and [`Error::RoomPoisoned`] is returned so later ticks cannot
+    /// build on a corrupted state.
     async fn resimulate(
+        &self,
+        r: &mut Runtime<S::Command, S::Snapshot>,
+        s: &mut S,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<u64>> {
+        // Retain every pre-rollback artifact so a failure can restore both the
+        // simulation and the recorded history to the state observed before the
+        // rollback began.
+        let head_snapshot = r
+            .history
+            .get(&through)
+            .map(|record| record.snapshot.clone());
+        let history_backup: BTreeMap<u64, TickRecord<S::Command, S::Snapshot>> = r
+            .history
+            .range(..=through)
+            .map(|(tick, record)| (*tick, record.clone()))
+            .collect();
+        if let Err(error) = self.resimulate_inner(r, s, from, through).await {
+            self.counters
+                .rollback_failures
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            // Rewrite the partially resimulated history back to its pre-rollback
+            // contents so no corrupted record survives.
+            for (tick, record) in history_backup {
+                r.history.insert(tick, record);
+            }
+            // Preserve the simulation state observed before the rollback began.
+            // A failed restore/apply/step may have left the simulation partially
+            // rewound, so reload the retained head snapshot when restoration is
+            // supported.
+            if let Some(head) = head_snapshot
+                && let Err(restore_error) = s.restore(self.tick(through), head).await
+            {
+                tracing::error!(
+                    room_id = %self.id,
+                    %error,
+                    %restore_error,
+                    "Rollback failed and pre-rollback state could not be restored"
+                );
+            }
+            self.poisoned.store(true, AtomicOrdering::Release);
+            return Err(Error::RoomPoisoned(error.to_string()));
+        }
+        self.counters
+            .rollbacks
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.counters
+            .resimulated
+            .fetch_add(through - from + 1, AtomicOrdering::Relaxed);
+        if let Some(publisher) = &self.publisher {
+            publisher.force_keyframe();
+        }
+        if let Some(o) = &self.observer
+            && let Err(error) = o.rollback(from, through).await
+        {
+            self.counters
+                .observer_errors
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            tracing::warn!(room_id = %self.id, %error, "Realtime rollback observer failed");
+        }
+        Ok((from..=through)
+            .filter(|number| number.is_multiple_of(self.config.snapshot_interval))
+            .collect())
+    }
+
+    async fn resimulate_inner(
         &self,
         r: &mut Runtime<S::Command, S::Snapshot>,
         s: &mut S,
@@ -608,15 +734,8 @@ impl<S: AuthoritativeSimulation> Room<S> {
         {
             return Err(Error::InvalidFrame("checkpoint corrupted".into()));
         }
-        if let Err(error) = s
-            .restore(self.tick(base), checkpoint.snapshot.clone())
-            .await
-        {
-            self.counters
-                .rollback_failures
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            return Err(error);
-        }
+        s.restore(self.tick(base), checkpoint.snapshot.clone())
+            .await?;
         let verified = s.snapshot(self.tick(base)).await?;
         if !checkpoint.hash.matches(&self.encode(s, &verified)?) {
             return Err(Error::InvalidFrame("restore mismatch".into()));
@@ -640,23 +759,6 @@ impl<S: AuthoritativeSimulation> Room<S> {
                 .ok_or_else(|| Error::InvalidConfig("rollback history".into()))?;
             record.snapshot = snapshot;
             record.hash = hash;
-        }
-        self.counters
-            .rollbacks
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        self.counters
-            .resimulated
-            .fetch_add(through - from + 1, AtomicOrdering::Relaxed);
-        if let Some(publisher) = &self.publisher {
-            publisher.force_keyframe();
-        }
-        if let Some(o) = &self.observer
-            && let Err(error) = o.rollback(from, through).await
-        {
-            self.counters
-                .observer_errors
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            tracing::warn!(room_id = %self.id, %error, "Realtime rollback observer failed");
         }
         Ok(())
     }
@@ -732,6 +834,7 @@ impl<S: AuthoritativeSimulation> Room<S> {
                 .load(AtomicOrdering::Relaxed),
             ticks_resimulated: self.counters.resimulated.load(AtomicOrdering::Relaxed),
             finalization_updates: self.counters.finalizations.load(AtomicOrdering::Relaxed),
+            poisoned: self.is_poisoned(),
         }
     }
 }
