@@ -10,83 +10,129 @@ import (
 
 // Graphics sdl graphics struct
 type Graphics struct {
-	renderer       *renderer
-	scale          float64
-	textures       []*texture
-	textureByShape map[*eff.Shape]*texture
+	renderer *renderer
+	// scale is the global scale captured at the start of each frame. It is
+	// only mutated from the SDL main thread between frames, so every shape in
+	// a frame is rendered at the same scale.
+	scale float64
+	// cache owns the decision logic for texture reuse, recreation, release and
+	// failure isolation. All of it is pure Go and unit tested in the eff
+	// package; this type only supplies SDL create/destroy callbacks.
+	cache *eff.TextureCache
+}
+
+// sdlTexture adapts an SDL texture to the eff.Texture interface.
+type sdlTexture struct {
+	texture *texture
+}
+
+func (t *sdlTexture) Destroy() {
+	if t != nil && t.texture != nil {
+		t.texture.destroy()
+		t.texture = nil
+	}
 }
 
 // NewGraphics creates a new Graphics with an sdl renderer pointer
 func NewGraphics(r *renderer, s float64) *Graphics {
-	g := Graphics{}
-	g.renderer = r
-	g.scale = s
-	g.textureByShape = make(map[*eff.Shape]*texture)
-	return &g
-}
-
-// Begin this must be called before calling draw functions
-func (graphics *Graphics) Begin(shape *eff.Shape) {
-	mainThread <- func() {
-		var texture *texture
-		var ok bool
-		if texture, ok = graphics.textureByShape[shape]; ok && !shape.TextureInvalid() {
-			// fmt.Println("Begin: Re-using texture", ok)
-			graphics.textures = append(graphics.textures, texture)
-			err := graphics.renderer.setTarget(texture)
-			if err != nil {
-				fmt.Println("Begin: Set target error", err)
-			}
-		} else {
-			// fmt.Println("Begin: Creating new texture")
-			if texture != nil {
-				for i, t := range graphics.textures {
-					if t == texture {
-						graphics.textures = append(graphics.textures[:i], graphics.textures[i+1:]...)
-					}
-				}
-				texture.destroy()
-			}
-
-			w := int(float64(shape.Rect().W) * graphics.scale)
-			h := int(float64(shape.Rect().H) * graphics.scale)
-
-			texture, err := graphics.renderer.createTexture(w, h)
-			if err != nil {
-				fmt.Println("Begin: Create Texture error", w, h, err)
-			}
-
-			graphics.textures = append(graphics.textures, texture)
-
-			err = graphics.renderer.setTextureBlendMode(texture, blendModeBlend)
-			if err != nil {
-				fmt.Println("Begin: Set texture blend mode error", err)
-			}
-
-			graphics.textureByShape[shape] = texture
-			shape.SetTextureInvalid(false)
-			err = graphics.renderer.setTarget(texture)
-			if err != nil {
-				fmt.Println("Begin: Set target error", err)
-			}
-		}
-
+	return &Graphics{
+		renderer: r,
+		scale:    s,
+		cache:    eff.NewTextureCache(),
 	}
 }
 
-// End this must be called at the end of a draw function
-func (graphics *Graphics) End(shape *eff.Shape) {
+// BeginFrame records the scale that will be used for the whole frame and
+// resets the composition stack.
+func (graphics *Graphics) BeginFrame(scale float64) {
+	graphics.scale = scale
+	graphics.cache.BeginFrame(scale)
+}
+
+// EndFrame marks the end of the frame and clears any residual stack state.
+func (graphics *Graphics) EndFrame() {
+	graphics.cache.EndFrame()
+}
+
+// Scale returns the scale captured for the current frame.
+func (graphics *Graphics) Scale() float64 {
+	return graphics.scale
+}
+
+// CachedTextureCount exposes the number of live cached textures; it backs the
+// no-leak invariant checks.
+func (graphics *Graphics) CachedTextureCount() int {
+	return graphics.cache.Len()
+}
+
+// PruneTextures releases textures belonging to drawables that are no longer in
+// the tree rooted at root.
+func (graphics *Graphics) PruneTextures(root eff.Drawable) {
+	graphics.cache.Prune(root)
+}
+
+// Begin this must be called before calling draw functions. It resolves the
+// render target for the shape through the texture cache. It returns an error
+// (without caching or leaving partial state) for zero-sized shapes or when
+// texture creation fails, so the caller can skip that subtree safely.
+func (graphics *Graphics) Begin(shape *eff.Shape) error {
+	scale := graphics.scale
+
+	entry, reuse, err := graphics.cache.Prepare(shape, scale, func(w, h int) (eff.Texture, error) {
+		var t *texture
+		var createErr error
+		mainThread <- func() {
+			t, createErr = graphics.renderer.createTexture(w, h)
+		}
+		if createErr != nil {
+			return nil, createErr
+		}
+		if t == nil {
+			return nil, errors.New("SDL_CreateTexture returned a nil texture")
+		}
+		return &sdlTexture{texture: t}, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	target := entry.Texture.(*sdlTexture).texture
+
+	mainThread <- func() {
+		if !reuse {
+			if blendErr := graphics.renderer.setTextureBlendMode(target, blendModeBlend); blendErr != nil {
+				fmt.Println("Begin: Set texture blend mode error", blendErr)
+			}
+		}
+		if targetErr := graphics.renderer.setTarget(target); targetErr != nil {
+			fmt.Println("Begin: Set target error", targetErr)
+		}
+	}
+
+	return nil
+}
+
+// End this must be called at the end of a draw function. It composites the
+// shape's texture onto its parent target (or the screen for the root) and pops
+// the composition stack.
+func (graphics *Graphics) End(shape *eff.Shape) error {
+	finished, parent, parentOK := graphics.cache.Finish()
+	if finished == nil {
+		return errors.New("End called without a matching Begin")
+	}
+
 	child := shape.Rect()
-	child.X = int(float64(child.X) * graphics.scale)
-	child.Y = int(float64(child.Y) * graphics.scale)
-	child.W = int(float64(child.W) * graphics.scale)
-	child.H = int(float64(child.H) * graphics.scale)
+	scale := graphics.scale
+	child.X = int(float64(child.X) * scale)
+	child.Y = int(float64(child.Y) * scale)
+	child.W = int(float64(child.W) * scale)
+	child.H = int(float64(child.H) * scale)
 
 	srcRect := &rect{
 		X: 0,
 		Y: 0,
-		W: int32(child.W),
-		H: int32(child.H),
+		W: int32(finished.Width),
+		H: int32(finished.Height),
 	}
 
 	destRect := &rect{
@@ -96,27 +142,31 @@ func (graphics *Graphics) End(shape *eff.Shape) {
 		H: int32(child.H),
 	}
 
-	mainThread <- func() {
-		var targetTexture *texture
-		if len(graphics.textures) > 1 {
-			targetTexture = graphics.textures[len(graphics.textures)-2]
-		}
-
-		err := graphics.renderer.setTarget(targetTexture)
-		if err != nil {
-			fmt.Println("End setTarget error", err)
-		}
-
-		texture := graphics.textures[len(graphics.textures)-1]
-		graphics.textures = graphics.textures[:len(graphics.textures)-1]
-
-		err = graphics.renderer.renderCopy(texture, srcRect, destRect)
-		if err != nil {
-			fmt.Println("End renderCopy error", err)
-		}
-
-		// texture.destroy()
+	var targetTexture *texture
+	if parentOK {
+		targetTexture = parent.Texture.(*sdlTexture).texture
 	}
+
+	var copyErr error
+	mainThread <- func() {
+		if err := graphics.renderer.setTarget(targetTexture); err != nil {
+			fmt.Println("End setTarget error", err)
+			copyErr = err
+		}
+
+		texture := finished.Texture.(*sdlTexture).texture
+		if err := graphics.renderer.renderCopy(texture, srcRect, destRect); err != nil {
+			fmt.Println("End renderCopy error", err)
+			copyErr = err
+		}
+	}
+
+	return copyErr
+}
+
+// ReleaseTexture frees the cached texture for the drawable.
+func (graphics *Graphics) ReleaseTexture(d eff.Drawable) {
+	graphics.cache.Release(d)
 }
 
 // DrawPoint draw a point on the screen specifying what color

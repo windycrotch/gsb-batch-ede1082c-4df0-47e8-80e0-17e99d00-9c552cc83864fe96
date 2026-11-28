@@ -211,22 +211,24 @@ func (c *Canvas) Run(setup func()) {
 	}
 
 	run := func() {
-		refreshUI := func() {
-			drawableW, _ := c.window.getDrawableSize()
-			scale := float64(drawableW) / float64(c.Rect().W)
-			c.sdlGraphics.scale = scale
+		refreshUI := func(scale float64) {
+			// Invalidate every cached texture and flag the tree for redraw. The
+			// new scale is captured by BeginFrame in the render loop before any
+			// shape is drawn, so the upcoming frame (including nested children)
+			// is rebuilt entirely at the new scale with no old/new mixing.
 			c.SetShouldDraw(true)
 			c.SetTextureInvalid(true)
 			c.RedrawChildren()
 			c.InvalidateChildTextures()
 			for _, font := range c.fonts {
-				font.refresh(c.sdlGraphics.scale)
+				font.refresh(scale)
 			}
 		}
 
 		c.running = true
 
 		for c.running {
+			var frameScale float64
 			mainThread <- func() {
 				for event := pollEvent(); event != nil; event = pollEvent() {
 					switch t := event.(type) {
@@ -363,8 +365,14 @@ func (c *Canvas) Run(setup func()) {
 				drawableW, _ := c.window.getDrawableSize()
 				scale := float64(drawableW) / float64(c.Rect().W)
 				if scale != c.sdlGraphics.scale {
-					refreshUI()
+					refreshUI(scale)
 				}
+				// Capture the scale for this frame. BeginFrame freezes it for
+				// the whole traversal; the resize above already invalidated
+				// every texture, so all visible nodes are recreated at this
+				// scale and no old-scale texture can be reused in this frame.
+				frameScale = scale
+				c.sdlGraphics.BeginFrame(frameScale)
 				c.sdlGraphics.renderer.setTarget(nil)
 				c.sdlGraphics.renderer.clear()
 			}
@@ -374,6 +382,11 @@ func (c *Canvas) Run(setup func()) {
 			c.HandleUpdate()
 
 			mainThread <- func() {
+				// Release textures for any nodes removed during earlier frames
+				// that the cache still holds, keeping its size bounded by the
+				// live node set.
+				c.sdlGraphics.PruneTextures(c)
+				c.sdlGraphics.EndFrame()
 
 				printFPS := func() {
 					delta = getTicks() - startTime

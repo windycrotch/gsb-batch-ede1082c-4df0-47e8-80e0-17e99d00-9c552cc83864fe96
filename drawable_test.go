@@ -1,6 +1,9 @@
 package eff
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 func TestAddRemoveChild(t *testing.T) {
 	var tests = []struct {
@@ -13,13 +16,20 @@ func TestAddRemoveChild(t *testing.T) {
 
 	d := &drawable{}
 
-	// Test race condition
+	// Exercise concurrent reads against mutations. The goroutine keeps its own
+	// stable reference so it never races with the nil-receiver check below.
+	readTarget := d
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		d.Children()
+		defer wg.Done()
+		readTarget.Children()
 	}()
 
 	// Remove a child before adding
-	d.RemoveChild(&drawable{})
+	if err := d.RemoveChild(&drawable{}); err == nil {
+		t.Fatal("removing a child that was never added should fail")
+	}
 
 	var expected int
 	for _, test := range tests {
@@ -46,9 +56,11 @@ func TestAddRemoveChild(t *testing.T) {
 		}
 	}
 
-	// Test if a drawable gets set to nil
-	d = nil
-	if err := d.AddChild(&drawable{}); err == nil {
-		t.Fatal(err)
+	wg.Wait()
+
+	// A nil drawable receiver must reject AddChild without panicking.
+	var nilDrawable *drawable
+	if err := nilDrawable.AddChild(&drawable{}); err == nil {
+		t.Fatal("AddChild on a nil drawable should return an error")
 	}
 }

@@ -1,5 +1,7 @@
 package eff
 
+import "log"
+
 type shape interface {
 	Drawable
 
@@ -33,33 +35,90 @@ type Shape struct {
 	drawCalls []func(Graphics)
 }
 
-// Draw this draws the shape and all of its children to the canvas, typically called by the canvas its added to
+// frameDrawable is implemented by Shape and therefore promoted to every type
+// that embeds Shape. It lets the frame traversal descend into a child without
+// re-acquiring the frame read lock.
+type frameDrawable interface {
+	drawFrame(canvas Canvas)
+}
+
+// Draw this draws the shape and all of its children to the canvas, typically called by the canvas its added to.
+//
+// The frame lock is acquired exactly once here and held for the whole tree
+// traversal, so the set of nodes rendered is the snapshot that existed at the
+// start of the frame: AddChild/RemoveChild block until the frame completes.
 func (shape *Shape) Draw(canvas Canvas) {
+	lock := shape.frameLock()
+	lock.RLock()
+	defer lock.RUnlock()
+
+	shape.draw(canvas)
+}
+
+// drawFrame is the lock-free traversal entry point used while an ancestor
+// already holds the frame read lock.
+func (shape *Shape) drawFrame(canvas Canvas) {
+	shape.draw(canvas)
+}
+
+// draw performs the actual traversal. It assumes the frame read lock is held
+// by an ancestor (or by Draw itself) and never re-acquires it.
+func (shape *Shape) draw(canvas Canvas) {
 	shape.mu.RLock()
-	defer shape.mu.RUnlock()
-	if shape.Graphics() == nil {
+	graphics := shape.graphics
+	children := make([]Drawable, len(shape.children))
+	copy(children, shape.children)
+	rect := shape.rect
+	shape.mu.RUnlock()
+
+	if graphics == nil {
 		return
 	}
 
-	shape.Graphics().Begin(shape)
+	// A zero-sized shape cannot own a texture. Skip it and its entire subtree
+	// for this frame without touching the renderer, so it can never leave a
+	// half-finished texture or corrupt the composition stack.
+	if rect.W <= 0 || rect.H <= 0 {
+		return
+	}
+
+	if err := graphics.Begin(shape); err != nil {
+		// Texture creation failed. Nothing was pushed onto the renderer stack,
+		// so the rest of the frame composites normally; this shape simply
+		// contributes nothing and will be retried on the next frame.
+		log.Printf("eff: skipping shape %v, Begin failed: %v", rect, err)
+		return
+	}
 
 	if shape.ShouldDraw() {
-
-		shape.Graphics().FillRect(Rect{X: 0, Y: 0, W: shape.Rect().W, H: shape.Rect().H}, shape.bgColor)
+		graphics.FillRect(Rect{X: 0, Y: 0, W: rect.W, H: rect.H}, shape.bgColor)
 		for _, fn := range shape.drawCalls {
-			fn(shape.Graphics())
+			fn(graphics)
 		}
 		shape.SetShouldDraw(false)
 
-		for _, child := range shape.children {
-			rect := shape.Rect()
-			if rect.LocalInside(child.Rect()) {
-				child.Draw(canvas)
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			childRect := child.Rect()
+			if rect.LocalInside(childRect) {
+				// The frame lock is already held. Route through the lock-free
+				// traversal for any Shape-based node (including types that
+				// embed Shape, such as the grid/scroll components) so the read
+				// lock is never taken recursively and cannot self-deadlock.
+				if internal, ok := child.(frameDrawable); ok {
+					internal.drawFrame(canvas)
+				} else {
+					child.Draw(canvas)
+				}
 			}
 		}
 	}
 
-	shape.Graphics().End(shape)
+	if err := graphics.End(shape); err != nil {
+		log.Printf("eff: End failed for shape %v: %v", rect, err)
+	}
 }
 
 // SetBackgroundColor sets the background color of the shape

@@ -44,7 +44,7 @@ func TestGetTextSize(t *testing.T) {
 
 	for _, test := range tests {
 		g := &Graphics{}
-		f, err := openFont(test.fontPath, test.pointSize)
+		f, err := openFont(test.fontPath, test.pointSize, 1.0)
 		if test.shouldFail != (err != nil) {
 			t.Fatal(err)
 		}

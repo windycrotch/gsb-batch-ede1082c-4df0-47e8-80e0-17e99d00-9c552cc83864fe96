@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // Drawable interface describing required methods for drawable objects
@@ -47,12 +48,19 @@ type drawable struct {
 	rect                 Rect
 	parent               Drawable
 	graphics             Graphics
-	drawNeeded           bool
-	textureInvalid       bool
+	drawNeeded           atomic.Bool
+	textureInvalid       atomic.Bool
 	children             []Drawable
 	updateHandler        func()
 	graphicsReadyHandler func()
 	resizeHandler        func()
+
+	// frameMu serializes tree mutation (AddChild/RemoveChild) against frame
+	// traversal. It is shared by every node in the same tree: the root creates
+	// it and AddChild propagates it to the attached subtree. A frame therefore
+	// renders an immutable snapshot of the node set that existed when the frame
+	// began.
+	frameMu *sync.RWMutex
 }
 
 func (d *drawable) init() {
@@ -61,6 +69,54 @@ func (d *drawable) init() {
 	if d.children == nil {
 		d.children = []Drawable{}
 	}
+}
+
+// frameLock returns the tree-wide traversal/mutation lock, creating one for a
+// detached tree on first use.
+func (d *drawable) frameLock() *sync.RWMutex {
+	d.mu.RLock()
+	lock := d.frameMu
+	d.mu.RUnlock()
+	if lock != nil {
+		return lock
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.frameMu == nil {
+		d.frameMu = &sync.RWMutex{}
+	}
+	return d.frameMu
+}
+
+// attachFrameLock propagates the tree-wide lock to d and all of its children.
+func (d *drawable) attachFrameLock(lock *sync.RWMutex) {
+	if lock == nil {
+		return
+	}
+
+	d.mu.Lock()
+	d.frameMu = lock
+	children := d.children
+	d.mu.Unlock()
+
+	for _, child := range children {
+		if child != nil {
+			attachFrameLockTo(child, lock)
+		}
+	}
+}
+
+// attachFrameLockTo is the interface-level entry point used across packages.
+func attachFrameLockTo(d Drawable, lock *sync.RWMutex) {
+	if holder, ok := d.(interface{ attachLock(*sync.RWMutex) }); ok {
+		holder.attachLock(lock)
+	}
+}
+
+// attachLock implements the frame lock propagation hook.
+func (d *drawable) attachLock(lock *sync.RWMutex) {
+	d.attachFrameLock(lock)
 }
 
 func (d *drawable) SetRect(r Rect) {
@@ -87,7 +143,9 @@ func (d *drawable) Rect() Rect {
 }
 
 func (d *drawable) SetParent(p Drawable) {
+	d.mu.Lock()
 	d.parent = p
+	d.mu.Unlock()
 }
 
 func (d *drawable) Parent() Drawable {
@@ -121,12 +179,20 @@ func (d *drawable) AddChild(c Drawable) error {
 	}
 
 	d.init()
+
+	// Block tree mutation while a frame is traversing this tree.
+	d.frameLock().Lock()
+	defer d.frameLock().Unlock()
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
 	c.SetParent(Drawable(d))
+	if lock := d.frameMu; lock != nil {
+		attachFrameLockTo(c, lock)
+	}
 
 	d.children = append(d.children, c)
+	d.mu.Unlock()
 
 	if d.graphics != nil {
 		c.SetGraphics(d.graphics)
@@ -146,8 +212,11 @@ func (d *drawable) RemoveChild(c Drawable) error {
 	}
 
 	d.init()
+
+	d.frameLock().Lock()
+	defer d.frameLock().Unlock()
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
 	index := -1
 	for i, child := range d.children {
@@ -157,16 +226,41 @@ func (d *drawable) RemoveChild(c Drawable) error {
 		}
 	}
 	if index == -1 {
+		d.mu.Unlock()
 		return fmt.Errorf("Could not find %v to remove", c)
 	}
+
+	removed := d.children[index]
+	graphics := removed.Graphics()
+
+	// Release every cached texture while the subtree still knows its graphics
+	// backend. This must happen before SetGraphics(nil), otherwise the removed
+	// node could no longer reach the backend and its texture would leak.
+	releaseTexturesWith(graphics, removed)
 
 	d.children[index].SetParent(nil)
 	d.children[index].SetGraphics(nil)
 
 	d.children = append(d.children[:index], d.children[index+1:]...)
+	d.mu.Unlock()
 
 	d.SetShouldDraw(true)
 	return nil
+}
+
+// releaseTexturesWith asks g to release every texture held by d and its
+// descendants. g is captured before the subtree is detached, so it remains
+// reachable even though the nodes' own Graphics field is cleared afterwards.
+func releaseTexturesWith(g Graphics, d Drawable) {
+	if d == nil {
+		return
+	}
+	if g != nil {
+		g.ReleaseTexture(d)
+	}
+	for _, child := range d.Children() {
+		releaseTexturesWith(g, child)
+	}
 }
 
 func (d *drawable) Children() []Drawable {
@@ -179,15 +273,21 @@ func (d *drawable) SetUpdateHandler(handler func()) {
 	d.updateHandler = handler
 }
 
+// HandleUpdate invokes update handlers. It deliberately does not hold the
+// frame lock while user code runs, because handlers are allowed to add and
+// remove children; those changes take effect on the next frame.
 func (d *drawable) HandleUpdate() {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	handler := d.updateHandler
+	children := make([]Drawable, len(d.children))
+	copy(children, d.children)
+	d.mu.RUnlock()
 
-	if d.updateHandler != nil {
-		d.updateHandler()
+	if handler != nil {
+		handler()
 	}
 
-	for _, child := range d.children {
+	for _, child := range children {
 		child.HandleUpdate()
 	}
 }
@@ -215,11 +315,11 @@ func (d *drawable) ParentOffsetRect() Rect {
 }
 
 func (d *drawable) ShouldDraw() bool {
-	return d.drawNeeded
+	return d.drawNeeded.Load()
 }
 
 func (d *drawable) SetShouldDraw(b bool) {
-	d.drawNeeded = b
+	d.drawNeeded.Store(b)
 	if d.Parent() != nil && b {
 		d.Parent().SetShouldDraw(b)
 	}
@@ -233,11 +333,11 @@ func (d *drawable) RedrawChildren() {
 }
 
 func (d *drawable) TextureInvalid() bool {
-	return d.textureInvalid
+	return d.textureInvalid.Load()
 }
 
 func (d *drawable) SetTextureInvalid(invalid bool) {
-	d.textureInvalid = invalid
+	d.textureInvalid.Store(invalid)
 }
 
 func (d *drawable) InvalidateChildTextures() {
