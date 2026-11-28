@@ -130,9 +130,11 @@ netease, qq, qq_wx, kugou, bilibili, soda
 | `GET` | `/api/v1/music/cover`                      | 代理下载封面图             |
 | `GET` | `/api/v1/music/qualities?source=netease`   | 查询平台音质与账号可用档位 |
 
-`/api/v1/music/search` 的 `q` 可以是关键词，也可以是平台分享链接。链接解析会自动识别歌曲、歌单或专辑。
+`/api/v1/music/search` 的 `q` 可以是关键词，也可以是平台分享链接。链接解析会自动识别歌曲、歌单或专辑，且保持单源语义，不参与多平台并发聚合。
 
-`/music/url`、`/music/stream` 和 `/music/inspect` 均支持 `quality` 参数。请求的档位不可用时，API 会按平台音质阶梯自动降级，并在响应或 `X-Audio-Quality` 头中返回实际档位。音质查询接口默认只返回平台支持的完整档位；增加 `probe=true` 后会探测当前 Cookie 对应的真实可用范围。
+关键词搜索并发查询各音源，单个平台报错或超时不会拖垮整个请求：其余平台的结果照常返回，响应的 `data.sources` 中每个平台都带有 `ok` 与 `error` 状态，并用 `data.success_sources` / `data.failed_sources` 分别列出成功与失败的平台。未指定 `sources` 时按 `type` 选择默认平台集合，指定后只查询这些平台；该行为在 `/api/v1/music/search` 与兼容入口 `/music/search` 上完全一致。
+
+`/music/url`、`/music/stream` 和 `/music/inspect` 均支持 `quality` 参数。每首歌严格按自身来源与请求档位独立沿平台音质阶梯降级，并发请求不同档位也不会互相串用；歌曲 `extra.quality` 的优先级高于查询参数。请求档位不可用时返回包含起始档位与最后错误的明确错误，而不会静默降级到 `auto`；可降级时在响应或 `X-Audio-Quality` 头中返回实际档位。上游在降级过程中连续失败会提前停止尝试。音质查询接口默认只返回平台支持的完整档位；增加 `probe=true` 后会探测当前 Cookie 对应的真实可用范围。
 
 ### Ranking
 

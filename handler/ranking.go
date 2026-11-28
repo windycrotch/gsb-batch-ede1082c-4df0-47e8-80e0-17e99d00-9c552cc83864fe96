@@ -29,6 +29,7 @@ func GetTopLists(c *gin.Context) {
 	sources := normalizedSources(c.QueryArray("sources"), service.GetTopListSourceNames())
 	results := make([]rankingSourceResult, len(sources))
 	var wg sync.WaitGroup
+	ctx := c.Request.Context()
 
 	for index, source := range sources {
 		results[index] = rankingSourceResult{
@@ -44,6 +45,10 @@ func GetTopLists(c *gin.Context) {
 		wg.Add(1)
 		go func(index int, source string, fn service.TopListsFunc) {
 			defer wg.Done()
+			if err := ctx.Err(); err != nil {
+				results[index].Error = err.Error()
+				return
+			}
 			topLists, err := fn()
 			if err != nil {
 				results[index].Error = err.Error()
@@ -57,7 +62,7 @@ func GetTopLists(c *gin.Context) {
 			results[index].TopLists = topLists
 		}(index, source, fn)
 	}
-	wg.Wait()
+	waitForSources(ctx, &wg)
 
 	allTopLists := make([]model.TopList, 0)
 	for _, result := range results {

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -21,9 +22,57 @@ import (
 	"github.com/guohuiyuan/music-lib/spotify"
 )
 
+// consecutiveQualityFailures is the number of back-to-back upstream failures
+// after which the fallback ladder gives up instead of hammering every
+// remaining lower tier. The threshold stays above the gap between common
+// premium requests (e.g. master) and the first playable mainstream tier
+// (e.g. high), so ordinary per-song unavailability still walks the ladder
+// while a genuinely failing platform stops early.
+const consecutiveQualityFailures = 4
+
 type ResolvedAudioQuality struct {
 	URL     string `json:"url"`
 	Quality string `json:"quality"`
+}
+
+// QualityFallbackError preserves the starting tier requested by the caller and
+// the last upstream error encountered while walking down the quality ladder.
+// It lets handlers return an explicit error instead of silently degrading.
+type QualityFallbackError struct {
+	Source       string
+	StartQuality model.AudioQuality
+	LastError    error
+}
+
+func (e *QualityFallbackError) Error() string {
+	if e == nil {
+		return "audio quality fallback failed"
+	}
+	if e.LastError != nil {
+		return fmt.Sprintf(
+			"audio unavailable from quality %s downward: %s",
+			e.StartQuality,
+			e.LastError.Error(),
+		)
+	}
+	return fmt.Sprintf("audio unavailable from quality %s downward", e.StartQuality)
+}
+
+// Unwrap exposes the last upstream error to errors.Is/errors.As.
+func (e *QualityFallbackError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.LastError
+}
+
+// AsQualityFallbackError extracts the structured fallback error, if present.
+func AsQualityFallbackError(err error) (*QualityFallbackError, bool) {
+	var fallbackErr *QualityFallbackError
+	if errors.As(err, &fallbackErr) {
+		return fallbackErr, true
+	}
+	return nil, false
 }
 
 var audioQualitySourceOrder = []string{
@@ -94,7 +143,7 @@ func GetDownloadFuncWithQuality(source, requestedQuality string) func(*model.Son
 		return nil
 	}
 	return func(song *model.Song) (string, error) {
-		resolved, err := resolveDownloadURL(qualityProvider, song, requestedQuality)
+		resolved, err := resolveDownloadURL(qualityProvider, source, song, requestedQuality)
 		if err != nil {
 			return "", err
 		}
@@ -103,11 +152,25 @@ func GetDownloadFuncWithQuality(source, requestedQuality string) func(*model.Son
 }
 
 func ResolveDownloadURL(source string, song *model.Song, requestedQuality string) (ResolvedAudioQuality, error) {
+	return resolveDownloadURLFunc(source, song, requestedQuality)
+}
+
+// resolveDownloadURLFunc is the indirection used by ResolveDownloadURL so that
+// tests can install a deterministic resolver without contacting any upstream.
+var resolveDownloadURLFunc = func(source string, song *model.Song, requestedQuality string) (ResolvedAudioQuality, error) {
 	qualityProvider := audioQualityProviderForSource(source)
 	if qualityProvider == nil {
 		return ResolvedAudioQuality{}, fmt.Errorf("unsupported audio quality source: %s", strings.TrimSpace(source))
 	}
-	return resolveDownloadURL(qualityProvider, song, requestedQuality)
+	return resolveDownloadURL(qualityProvider, source, song, requestedQuality)
+}
+
+// ResolveDownloadURLFuncForTest swaps the URL resolver and returns a restore
+// function. It is intended exclusively for handler-level tests.
+func ResolveDownloadURLFuncForTest(fn func(string, *model.Song, string) (ResolvedAudioQuality, error)) func() {
+	previous := resolveDownloadURLFunc
+	resolveDownloadURLFunc = fn
+	return func() { resolveDownloadURLFunc = previous }
 }
 
 func ResolveSodaDownloadInfo(song *model.Song, requestedQuality string) (*soda.DownloadInfo, string, error) {
@@ -118,6 +181,7 @@ func ResolveSodaDownloadInfo(song *model.Song, requestedQuality string) (*soda.D
 	}
 
 	var lastErr error
+	consecutiveFailures := 0
 	for _, quality := range order {
 		info, resolveErr := sodaProvider.GetDownloadInfoWithQuality(song, string(quality))
 		if resolveErr == nil && info != nil && strings.TrimSpace(info.URL) != "" {
@@ -125,14 +189,23 @@ func ResolveSodaDownloadInfo(song *model.Song, requestedQuality string) (*soda.D
 		}
 		if resolveErr != nil {
 			lastErr = resolveErr
+			consecutiveFailures++
+			if consecutiveFailures >= consecutiveQualityFailures {
+				break
+			}
 		} else {
 			lastErr = fmt.Errorf("soda returned an empty download URL for quality %s", quality)
+			consecutiveFailures = 0
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no playable soda quality was found")
 	}
-	return nil, "", fmt.Errorf("audio unavailable from quality %s downward: %w", order[0], lastErr)
+	return nil, "", &QualityFallbackError{
+		Source:       "soda",
+		StartQuality: order[0],
+		LastError:    lastErr,
+	}
 }
 
 func audioQualityProviderForSource(source string) provider.AudioQualityProvider {
@@ -150,6 +223,7 @@ func audioQualityProviderForSource(source string) provider.AudioQualityProvider 
 
 func resolveDownloadURL(
 	qualityProvider provider.AudioQualityProvider,
+	source string,
 	song *model.Song,
 	requestedQuality string,
 ) (ResolvedAudioQuality, error) {
@@ -159,6 +233,7 @@ func resolveDownloadURL(
 	}
 
 	var lastErr error
+	consecutiveFailures := 0
 	for _, quality := range order {
 		downloadURL, resolveErr := qualityProvider.GetDownloadURLWithQuality(song, string(quality))
 		if resolveErr == nil && strings.TrimSpace(downloadURL) != "" {
@@ -169,18 +244,26 @@ func resolveDownloadURL(
 		}
 		if resolveErr != nil {
 			lastErr = resolveErr
+			consecutiveFailures++
+			// When the upstream platform fails repeatedly there is no point in
+			// walking every remaining tier: stop early and report the start
+			// tier together with the last error.
+			if consecutiveFailures >= consecutiveQualityFailures {
+				break
+			}
 		} else {
 			lastErr = fmt.Errorf("source returned an empty download URL for quality %s", quality)
+			consecutiveFailures = 0
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no playable quality was found")
 	}
-	return ResolvedAudioQuality{}, fmt.Errorf(
-		"audio unavailable from quality %s downward: %w",
-		order[0],
-		lastErr,
-	)
+	return ResolvedAudioQuality{}, &QualityFallbackError{
+		Source:       source,
+		StartQuality: order[0],
+		LastError:    lastErr,
+	}
 }
 
 func audioQualityFallbackOrder(song *model.Song, requestedQuality string) ([]model.AudioQuality, error) {

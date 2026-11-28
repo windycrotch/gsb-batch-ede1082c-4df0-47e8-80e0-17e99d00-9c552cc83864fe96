@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -152,6 +153,25 @@ func isShareLink(raw string) bool {
 	return strings.HasPrefix(value, "http://") ||
 		strings.HasPrefix(value, "https://") ||
 		strings.HasPrefix(value, "spotify:")
+}
+
+// waitForSources waits for the fan-out goroutines unless the request is
+// cancelled first. Every worker independently checks the same context before
+// doing work and only mutates shared state under its mutex, so on cancellation
+// the handler may return promptly while the remaining workers become harmless
+// no-ops that finish on their own.
+func waitForSources(ctx context.Context, wg *sync.WaitGroup) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func parsePositiveIntQuery(c *gin.Context, name string, fallback int) int {
@@ -347,7 +367,7 @@ func UnifiedSearch(c *gin.Context) {
 		keyword = strings.TrimSpace(c.Query("keyword")) // 兼容旧版
 	}
 	searchType := c.DefaultQuery("type", "song")
-	sources := c.QueryArray("sources")
+	sources := normalizedSources(c.QueryArray("sources"), nil)
 
 	if len(sources) == 0 {
 		if searchType == "album" {
@@ -362,9 +382,13 @@ func UnifiedSearch(c *gin.Context) {
 	var allSongs []model.Song
 	var allPlaylists []model.Playlist
 	var allAlbums []model.Playlist
+	var sourceStatuses []service.SourceStatus
 	var errorMsg string
 
 	if isShareLink(keyword) {
+		// Link parsing keeps its original single-source semantics: it never
+		// fans out across platforms and does not participate in aggregation.
+		sourceStatuses = nil
 		src := service.DetectSource(keyword)
 		if src == "" {
 			c.JSON(400, Response{Code: 400, Msg: "不支持该链接的解析，或无法识别来源"})
@@ -409,50 +433,25 @@ func UnifiedSearch(c *gin.Context) {
 			errorMsg = fmt.Sprintf("解析失败: 暂不支持 %s 平台的此链接类型或解析出错", src)
 		}
 	} else {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-
-		for _, src := range sources {
-			wg.Add(1)
-			go func(s string) {
-				defer wg.Done()
-				if searchType == "album" {
-					if fn := service.GetAlbumSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allAlbums = append(allAlbums, res...)
-							mu.Unlock()
-						}
-					}
-				} else if searchType == "playlist" {
-					if fn := service.GetPlaylistSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allPlaylists = append(allPlaylists, res...)
-							mu.Unlock()
-						}
-					}
-				} else {
-					if fn := service.GetSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allSongs = append(allSongs, res...)
-							mu.Unlock()
-						}
-					}
-				}
-			}(src)
+		// The request context is cancelled when the client disconnects or the
+		// server shuts down, so in-flight platform searches converge instead
+		// of leaking goroutines. Each platform failure is isolated and only
+		// affects its own SourceStatus entry.
+		ctx := c.Request.Context()
+		var aggregation service.SearchAggregation
+		switch searchType {
+		case "album":
+			aggregation = service.SearchAlbums(ctx, keyword, sources)
+		case "playlist":
+			aggregation = service.SearchPlaylists(ctx, keyword, sources)
+		default:
+			searchType = "song"
+			aggregation = service.SearchAll(ctx, keyword, sources)
 		}
-		wg.Wait()
+		allSongs = aggregation.Songs
+		allPlaylists = aggregation.Playlists
+		allAlbums = aggregation.Albums
+		sourceStatuses = aggregation.Sources
 	}
 
 	if errorMsg != "" {
@@ -460,16 +459,43 @@ func UnifiedSearch(c *gin.Context) {
 		return
 	}
 
+	data := gin.H{
+		"type":      searchType,
+		"songs":     allSongs,
+		"playlists": allPlaylists,
+		"albums":    allAlbums,
+	}
+	if sourceStatuses != nil {
+		data["sources"] = sourceStatuses
+		data["failed_sources"] = failedSourceNames(sourceStatuses)
+		data["success_sources"] = successfulSourceNames(sourceStatuses)
+	}
+
 	c.JSON(200, Response{
 		Code: 200,
 		Msg:  "success",
-		Data: gin.H{
-			"type":      searchType,
-			"songs":     allSongs,
-			"playlists": allPlaylists,
-			"albums":    allAlbums,
-		},
+		Data: data,
 	})
+}
+
+func failedSourceNames(statuses []service.SourceStatus) []string {
+	failed := make([]string, 0)
+	for _, status := range statuses {
+		if !status.OK {
+			failed = append(failed, status.Source)
+		}
+	}
+	return failed
+}
+
+func successfulSourceNames(statuses []service.SourceStatus) []string {
+	successful := make([]string, 0)
+	for _, status := range statuses {
+		if status.OK {
+			successful = append(successful, status.Source)
+		}
+	}
+	return successful
 }
 
 // ==========================================
@@ -512,11 +538,18 @@ func StreamMusic(c *gin.Context) {
 	}
 
 	quality := requestedAudioQuality(c)
+	// Cancelling the request context (client disconnect or server shutdown)
+	// must close every upstream connection opened on behalf of this request.
+	ctx := c.Request.Context()
 
 	if source == "soda" {
 		info, resolvedQuality, err := service.ResolveSodaDownloadInfo(tempSong, quality)
 		if err != nil {
-			c.String(502, "Soda info error")
+			if _, ok := service.AsQualityFallbackError(err); ok {
+				c.String(502, "Soda quality resolution failed: %s", err.Error())
+			} else {
+				c.String(502, "Soda info error: %s", err.Error())
+			}
 			return
 		}
 		tempSong.Ext = info.Format
@@ -527,6 +560,7 @@ func StreamMusic(c *gin.Context) {
 			c.String(502, "Soda request error")
 			return
 		}
+		req = req.WithContext(ctx)
 		resp, err := (&http.Client{}).Do(req)
 		if err != nil {
 			c.String(502, "Soda stream error")
@@ -546,7 +580,13 @@ func StreamMusic(c *gin.Context) {
 
 	resolved, err := service.ResolveDownloadURL(source, tempSong, quality)
 	if err != nil || resolved.URL == "" {
-		c.String(404, "Failed to get URL")
+		// Unsupported tiers and exhausted fallback ladders return an explicit
+		// error instead of silently dropping back to auto.
+		if err != nil {
+			c.String(404, "Failed to resolve audio: %s", err.Error())
+		} else {
+			c.String(404, "Failed to get URL")
+		}
 		return
 	}
 	filename := fmt.Sprintf("%s - %s.%s", name, artist, songExtension(tempSong, resolved.URL))
@@ -557,6 +597,10 @@ func StreamMusic(c *gin.Context) {
 		c.String(502, "Upstream request error")
 		return
 	}
+	// Tying the upstream request to the request context guarantees the
+	// upstream TCP connection is torn down as soon as the client aborts the
+	// streamed response, preventing connection leaks.
+	req = req.WithContext(ctx)
 
 	client := &http.Client{}
 	resp, err := client.Do(req)
@@ -574,7 +618,26 @@ func StreamMusic(c *gin.Context) {
 
 	setDownloadHeader(c, filename)
 	c.Status(resp.StatusCode)
-	io.Copy(c.Writer, resp.Body)
+	// Copy while watching the request context: a client disconnect or server
+	// shutdown closes the upstream body (releasing the connection) even when
+	// the response writer does not surface the broken pipe immediately.
+	copyStreamWithContext(ctx, c.Writer, resp.Body)
+}
+
+// copyStreamWithContext pumps bytes from the upstream reader to the response
+// writer until either the copy finishes or the request context is cancelled.
+// On cancellation it returns promptly; the caller's deferred body close then
+// releases the upstream connection.
+func copyStreamWithContext(ctx context.Context, dst io.Writer, src io.Reader) {
+	copyDone := make(chan struct{})
+	go func() {
+		io.Copy(dst, src)
+		close(copyDone)
+	}()
+	select {
+	case <-copyDone:
+	case <-ctx.Done():
+	}
 }
 
 // InspectMusic 探测音频大小与码率
@@ -592,15 +655,17 @@ func InspectMusic(c *gin.Context) {
 	song := songFromQuery(c)
 	src := song.Source
 	durStr := c.Query("duration")
+	ctx := c.Request.Context()
 
 	var urlStr string
-	var err error
 	var resolvedQuality string
 
 	if src == "soda" {
 		info, sodaQuality, sErr := service.ResolveSodaDownloadInfo(song, requestedAudioQuality(c))
 		if sErr != nil {
-			c.JSON(200, gin.H{"valid": false})
+			// Surface the explicit quality/fallback error instead of hiding it
+			// behind a bare valid:false response.
+			c.JSON(200, gin.H{"valid": false, "error": sErr.Error()})
 			return
 		}
 		urlStr = info.URL
@@ -608,16 +673,20 @@ func InspectMusic(c *gin.Context) {
 		song.Ext = info.Format
 	} else {
 		resolved, resolveErr := service.ResolveDownloadURL(src, song, requestedAudioQuality(c))
-		err = resolveErr
-		urlStr = resolved.URL
-		resolvedQuality = resolved.Quality
-		if err != nil || urlStr == "" {
-			c.JSON(200, gin.H{"valid": false})
+		if resolveErr != nil || resolved.URL == "" {
+			message := "no playable url"
+			if resolveErr != nil {
+				message = resolveErr.Error()
+			}
+			c.JSON(200, gin.H{"valid": false, "error": message})
 			return
 		}
+		urlStr = resolved.URL
+		resolvedQuality = resolved.Quality
 	}
 
 	req, _ := buildReq("GET", urlStr, src, "bytes=0-1")
+	req = req.WithContext(ctx)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 
@@ -704,6 +773,7 @@ func SwitchSource(c *gin.Context) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var candidates []candidate
+	ctx := c.Request.Context()
 
 	for _, src := range sources {
 		if src == "" || src == current || src == "soda" || src == "fivesing" {
@@ -717,6 +787,9 @@ func SwitchSource(c *gin.Context) {
 		wg.Add(1)
 		go func(s string) {
 			defer wg.Done()
+			if err := ctx.Err(); err != nil {
+				return
+			}
 			res, err := fn(keyword)
 			if (err != nil || len(res) == 0) && artist != "" {
 				res, _ = fn(name)
@@ -752,7 +825,7 @@ func SwitchSource(c *gin.Context) {
 			}
 		}(src)
 	}
-	wg.Wait()
+	waitForSources(ctx, &wg)
 
 	if len(candidates) == 0 {
 		c.JSON(404, gin.H{"error": "no match"})
@@ -818,7 +891,14 @@ func GetMusicUrl(c *gin.Context) {
 	src := song.Source
 	resolved, err := service.ResolveDownloadURL(src, song, requestedAudioQuality(c))
 	if err != nil {
-		c.JSON(500, Response{Code: 500, Msg: err.Error()})
+		// A tier unsupported by this source, or a fully exhausted fallback
+		// ladder, must surface as an explicit error rather than silently
+		// downgrading the request to auto.
+		status := 500
+		if _, ok := service.AsQualityFallbackError(err); ok {
+			status = 502
+		}
+		c.JSON(status, Response{Code: status, Msg: err.Error()})
 		return
 	}
 	c.JSON(200, Response{Code: 200, Msg: "success", Data: gin.H{
@@ -988,6 +1068,7 @@ func GetRecommendPlaylists(c *gin.Context) {
 	var allPlaylists []model.Playlist
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	ctx := c.Request.Context()
 
 	for _, src := range sources {
 		fn := service.GetRecommendFunc(src)
@@ -997,6 +1078,9 @@ func GetRecommendPlaylists(c *gin.Context) {
 		wg.Add(1)
 		go func(s string) {
 			defer wg.Done()
+			if err := ctx.Err(); err != nil {
+				return
+			}
 			res, err := fn()
 			if err == nil && len(res) > 0 {
 				for i := range res {
@@ -1008,7 +1092,7 @@ func GetRecommendPlaylists(c *gin.Context) {
 			}
 		}(src)
 	}
-	wg.Wait()
+	waitForSources(ctx, &wg)
 	c.JSON(200, Response{Code: 200, Msg: "success", Data: allPlaylists})
 }
 
