@@ -82,7 +82,9 @@ func (p *Player) BufferedSize() int {
 // UnplayedSize returns the byte size of the data read from the source that the audio hardware has not played yet:
 // the buffered data, and the data sent to the audio hardware but not played yet, also after Pause and after the end
 // of the source. While the platform does not report how long the audio hardware takes to play, UnplayedSize returns
-// the same as BufferedSize. After Seek or Reset, the data sent before it is not counted.
+// the same as BufferedSize. When the platform's last report is stale or implausible, the data sent and not known to
+// be played still counts; once a report comes again, what it says is played is counted only once. After Seek or
+// Reset, the data sent before it is not counted, even if a driver reports the old interval later.
 func (p *Player) UnplayedSize() int {
 	return p.player.UnplayedSize()
 }

@@ -66,13 +66,23 @@ type Mux struct {
 	// mixed counts the samples ReadFloat32s has mixed.
 	mixed atomic.Int64
 
-	// playedMu guards the driver's last report: frame playedFrame of the mix is
-	// played at playedAt, reported at reportedAt, while playedKnown is set.
-	playedMu    sync.Mutex
-	playedKnown bool
-	playedFrame int64
-	playedAt    time.Time
-	reportedAt  time.Time
+	// playedMu guards what is known about how much of the mix the audio
+	// hardware has played.
+	//
+	// The driver's last report says frame playedFrame of the mix is played at
+	// playedAt, and arrived at reportedAt, while playedKnown is set. playedReported
+	// says the driver has made a report that can be trusted at least once, and so
+	// reports where it is in the mix at all. playedSamples is the most samples of
+	// the mix known to have been played; it only grows, so what was once judged
+	// played is never counted as unplayed again, and a stale report that points
+	// back does not undo it.
+	playedMu       sync.Mutex
+	playedKnown    bool
+	playedReported bool
+	playedFrame    int64
+	playedAt       time.Time
+	reportedAt     time.Time
+	playedSamples  int64
 }
 
 // maxSentSpans is the most spans of the mix a player remembers its data went
@@ -183,11 +193,21 @@ func (m *Mux) removePlayer(player *playerImpl) {
 // least once every reportLifetime while playing. A report holds for
 // reportLifetime, and one with at more than maxReportedDelay after the report,
 // or more than reportLifetime before it, is taken as unknown.
+//
+// A report that is taken as unknown clears the current report but keeps what is
+// already known to be played: it never makes played data unplayed again.
 func (m *Mux) SetPlayed(frame int64, at time.Time) {
 	now := time.Now()
+	if frame < 0 {
+		frame = 0
+	}
 
 	m.playedMu.Lock()
 	defer m.playedMu.Unlock()
+
+	// The driver reports its position at least once, even when this report
+	// cannot be used.
+	m.playedReported = true
 
 	if at.Sub(now) > maxReportedDelay || now.Sub(at) > reportLifetime {
 		m.playedKnown = false
@@ -197,6 +217,7 @@ func (m *Mux) SetPlayed(frame int64, at time.Time) {
 	m.playedFrame = frame
 	m.playedAt = at
 	m.reportedAt = now
+	m.advancePlayedLocked(now)
 }
 
 // ClearPlayed clears the driver's last report.
@@ -207,23 +228,40 @@ func (m *Mux) ClearPlayed() {
 	m.playedKnown = false
 }
 
-// played returns how many of the samples mixed have been played, and whether the
-// driver reports it.
+// played returns how many of the samples mixed are known to have been played,
+// and whether the driver reports its position at all.
+//
+// A report that is still valid extrapolates the progress with the clock and
+// raises the mark. With no valid report, the mark stays where it was: what was
+// already judged played stays played, and what is not known to be played stays
+// unplayed, as the hardware may play it once a report comes again.
 func (m *Mux) played() (int64, bool) {
-	now := time.Now()
-
 	m.playedMu.Lock()
-	known, frame, at, reportedAt := m.playedKnown, m.playedFrame, m.playedAt, m.reportedAt
-	m.playedMu.Unlock()
+	defer m.playedMu.Unlock()
 
-	if !known || now.Sub(reportedAt) > reportLifetime {
-		return 0, false
+	m.advancePlayedLocked(time.Now())
+	return m.playedSamples, m.playedReported
+}
+
+// advancePlayedLocked raises playedSamples by what the current report implies,
+// if it is valid. When advancePlayedLocked is called, playedMu must be locked.
+func (m *Mux) advancePlayedLocked(now time.Time) {
+	if !m.playedKnown || now.Sub(m.reportedAt) > reportLifetime {
+		return
 	}
-	// The frames around the one reported are played at the sample rate.
-	frame += int64(now.Sub(at)) * int64(m.sampleRate) / int64(time.Second)
-	// No more than is mixed has been played, as when the device has run dry
-	// since the report.
-	return min(frame*int64(m.channelCount), m.mixed.Load()), true
+	// No more than is mixed has been played, as when the device runs dry after
+	// the report. Clamping the reported frame first also keeps a bogus report
+	// from overflowing the count.
+	maxFrame := m.mixed.Load() / int64(m.channelCount)
+	base := min(m.playedFrame, maxFrame)
+	// The frames around the one reported are played at the sample rate. The
+	// report's time may be ahead of now, as the reported frame is played later,
+	// so the progress can be negative.
+	frame := base + int64(now.Sub(m.playedAt))*int64(m.sampleRate)/int64(time.Second)
+	frame = max(0, min(frame, maxFrame))
+	if samples := frame * int64(m.channelCount); samples > m.playedSamples {
+		m.playedSamples = samples
+	}
 }
 
 // Stop stops the Mux from reading the players' sources.
@@ -633,14 +671,21 @@ func (p *playerImpl) UnplayedSize() int {
 	p.m.Lock()
 	defer p.m.Unlock()
 
-	n := p.buffered()
-	played, ok := p.mux.played()
-	if !ok {
-		// What is sent stays, as it may be played once the driver reports again,
-		// as after Resume.
-		return n
+	// Keep the mark where it is while no report is valid: what was sent before
+	// and not known played is still to be played. When a report is valid, the
+	// mark advances with the clock, and what it passes is dropped for good, so
+	// nothing is deducted twice.
+	played, reported := p.mux.played()
+	if !reported {
+		// A platform that never reports how long the audio hardware takes to
+		// play cannot account for what is sent, so only the internal buffer
+		// counts.
+		return p.buffered()
 	}
+
 	p.dropPlayed(played)
+
+	n := p.buffered()
 	for _, s := range p.sent {
 		n += int(s.end-max(s.start, played)) * p.mux.format.ByteLength()
 	}
