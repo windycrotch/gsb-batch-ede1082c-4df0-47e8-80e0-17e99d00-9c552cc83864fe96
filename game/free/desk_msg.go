@@ -74,6 +74,8 @@ func (a *DeskFree) closeTick() {
 		//停止发送消息
 		close(a.stopCh)
 	}
+	//标记关桌,计时器不再触发结算
+	a.closed = true
 	//离开消息
 	for k, p := range a.pids {
 		msg2 := &pb.LeaveDesk{

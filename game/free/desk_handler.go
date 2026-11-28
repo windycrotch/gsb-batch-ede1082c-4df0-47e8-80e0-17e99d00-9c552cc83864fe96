@@ -14,7 +14,8 @@ func (a *DeskFree) HandlerLogic(msg interface{}, ctx actor.Context) {
 	case *pb.CloseDesk:
 		arg := msg.(*pb.CloseDesk)
 		glog.Debugf("CloseDesk %#v", arg)
-		//TODO
+		//关闭牌桌,停止计时器,退还未结算下注
+		a.closeTick()
 		//响应
 		//rsp := new(pb.ClosedDesk)
 		//ctx.Respond(rsp)
@@ -107,7 +108,11 @@ func (a *DeskFree) HandlerLogic(msg interface{}, ctx actor.Context) {
 		glog.Debugf("CLeave %#v", arg)
 		userid := a.getRouter(ctx)
 		errcode := a.Leave(userid)
-		if errcode == pb.OK {
+		if errcode != pb.OK {
+			//响应
+			rsp := new(pb.SLeave)
+			rsp.Error = errcode
+			ctx.Respond(rsp)
 			return
 		}
 		//离开消息
@@ -117,10 +122,6 @@ func (a *DeskFree) HandlerLogic(msg interface{}, ctx actor.Context) {
 		}
 		nodePid.Tell(msg2)
 		ctx.Respond(msg2)
-		//响应
-		rsp := new(pb.SLeave)
-		rsp.Error = errcode
-		ctx.Respond(rsp)
 	case *pb.ChangeCurrency:
 		arg := msg.(*pb.ChangeCurrency)
 		//充值或购买同步

@@ -60,6 +60,7 @@ func (a *DeskActor) HandlerMsg(msg interface{}, ctx actor.Context) {
 		handler.SyncConfig(arg)
 	case *pb.ChangeCurrency:
 		arg := msg.(*pb.ChangeCurrency)
+		glog.Debugf("ChangeCurrency %#v", arg)
 		//TODO
 		//离线用户结算问题通知到dbms,
 		//应该检测是否已经登录其它节点，

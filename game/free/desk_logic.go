@@ -65,6 +65,8 @@ type DeskFree struct {
 	router map[string]string
 	//关闭通道
 	stopCh chan struct{}
+	//关桌标志,关桌后计时器不再触发结算
+	closed bool
 	//name
 	Name string
 }
@@ -319,6 +321,7 @@ func (t *DeskFree) Leave(userid string) pb.ErrCode {
 		t.delBeDealer(userid, p)
 	}
 	t.leaveBeDealer(userid, p) //清空上庄列表
+	t.leaveBet(userid, p)      //退还未结算下注
 	//广播消息
 	msg := handler.LeaveMsg(userid, t.seats[userid])
 	t.broadcast(msg)
@@ -389,6 +392,40 @@ func (t *DeskFree) leaveBeDealer(userid string, p *data.User) {
 			break
 		}
 	}
+}
+
+//离开房间退还未结算下注,清理下注数据
+func (t *DeskFree) leaveBet(userid string, p *data.User) {
+	num, ok := t.bets[userid]
+	if !ok || num == 0 {
+		return
+	}
+	//退回已下注金额
+	t.sendFreeCoin(p, int32(num), data.LogType5)
+	//清理各位置下注
+	seatBets := map[uint32]map[string]uint32{
+		SEAT2: t.tian,
+		SEAT3: t.di,
+		SEAT4: t.xuan,
+		SEAT5: t.huang,
+	}
+	for seat, m := range seatBets {
+		if v, ok2 := m[userid]; ok2 && v > 0 {
+			if t.seatBets[seat] >= v {
+				t.seatBets[seat] -= v
+			} else {
+				t.seatBets[seat] = 0
+			}
+			delete(m, userid)
+		}
+	}
+	//清理当局总下注
+	if t.num >= num {
+		t.num -= num
+	} else {
+		t.num = 0
+	}
+	delete(t.bets, userid)
 }
 
 //玩家离开
@@ -502,6 +539,10 @@ func (t *DeskFree) ChoiceBet(userid string, seatBet, num uint32) pb.ErrCode {
 
 //结束牌局,ok=true投票解散
 func (t *DeskFree) close() {
+	//退回未结算下注
+	for k, p := range t.players {
+		t.leaveBet(k, p)
+	}
 	//下庄
 	if t.dealer != "" {
 		p := t.players[t.dealer]
@@ -513,7 +554,15 @@ func (t *DeskFree) close() {
 		t.broadcast(msg)
 		//TODO p.SetRoom(nil) //清除玩家房间数据
 		//glog.Infof("desk close userid : %s", k)
+		//清除数据
+		delete(t.seats, k)
+		delete(t.players, k)
 	}
+	//清理路由
+	t.pids = make(map[string]*actor.PID)
+	t.router = make(map[string]string)
+	//重置牌局状态,防止重复关桌时重复退款
+	t.gameInit()
 	//if t.closeCh != nil {
 	//	t.closeCh <- true
 	//	close(t.closeCh) //关闭计时器
@@ -527,6 +576,10 @@ func (t *DeskFree) close() {
 
 //计时器
 func (t *DeskFree) tickerHandler() {
+	//已关桌,不再触发结算
+	if t.closed {
+		return
+	}
 	//超时判断
 	if t.state != STATE_FREE_READY {
 		t.timerL() //逻辑处理
@@ -631,6 +684,11 @@ func (t *DeskFree) gameOver() {
 	t.shuffle() //洗牌
 	t.deal()    //发牌
 	t.paili()   //发牌
+	t.settle()  //结算
+}
+
+//结算
+func (t *DeskFree) settle() {
 	// 结算
 	cs1 := t.getHandCards(SEAT1)   //庄家牌
 	cs2 := t.getHandCards(SEAT2)   //庄家牌
@@ -944,17 +1002,22 @@ func (t *DeskFree) dealer_jiesuan1() {
 				}
 				//扣除位置数
 				t.sendFreeCoin(p, val2, data.LogType6)
-				t.score3[k][userid] = val2
-				t.score[k] += val2
-				t.score2[userid] += val2
+				//净输赢(发放金额中包含了退回的下注本金)
+				score := val2 - int32(betNum)
+				t.score3[k][userid] = score
+				t.score[k] += score
+				t.score2[userid] += score
 				t.score[SEAT1] -= int32(num)
 			}
 		}
 	}
 }
 
-//不足赔付
+//不足赔付,按庄家携带比例分配赔付,剩余下注额退回
 func (t *DeskFree) dealer_jiesuan2(num uint32) {
+	if num == 0 {
+		return
+	}
 	m := make(map[uint32]uint32)
 	for k, v := range t.multiple {
 		if v > 0 { //表示庄家赢
@@ -965,8 +1028,9 @@ func (t *DeskFree) dealer_jiesuan2(num uint32) {
 			if v2 < 0 {
 				v2 = 1 //1倍
 			}
-			num1 := t.seatBets[k] * uint32(v2) //当前位置的总金额
-			num2 := (num1 / num) * t.carry
+			num1 := t.seatBets[k] * uint32(v2) //当前位置赔付总金额
+			//按位置赔付占比分配庄家携带(先乘后除,避免整除丢为0)
+			num2 := uint32(uint64(num1) * uint64(t.carry) / uint64(num))
 			m[k] = num2 //位置分到金额
 		}
 	}
@@ -974,26 +1038,32 @@ func (t *DeskFree) dealer_jiesuan2(num uint32) {
 		tmp := t.getBets(seat)
 		betsNum := t.seatBets[seat]
 		t.score3[seat] = make(map[string]int32)
+		if betsNum == 0 {
+			continue
+		}
 		for userid, betNum := range tmp {
 			p := t.getPlayer(userid)
 			if p == nil {
 				continue
 			}
-			num2 := (betNum / betsNum) * val //分到金额
-			num3 := num2 + betNum            //加上下注额
-			//奖池抽成
-			val1 := int32(math.Trunc(float64(num3) * 0.05))
+			//按下注占比分得分摊赔付(先乘后除,避免整除丢为0)
+			num2 := uint32(uint64(betNum) * uint64(val) / uint64(betsNum))
+			//奖池抽成,只对赔付部分抽成,下注本金全部退回
+			val1 := int32(math.Trunc(float64(num2) * 0.05))
 			t.pond += uint32(val1) //更新奖池
-			val2 := int32(num3) - val1
+			val2 := int32(num2) - val1
 			if val2 < 0 {
 				val2 = 0
 			}
-			//扣除位置数
-			t.sendFreeCoin(p, val2, data.LogType6)
+			//退回下注本金并发放分摊赔付
+			t.sendFreeCoin(p, val2+int32(betNum), data.LogType6)
+			//净输赢(本金退回,不计入输赢)
 			t.score3[seat][userid] = val2
 			t.score[seat] += val2
 			t.score2[userid] += val2
 			t.score[SEAT1] -= int32(num2)
+			//扣除庄家携带
+			t.carry -= num2
 		}
 	}
 }
