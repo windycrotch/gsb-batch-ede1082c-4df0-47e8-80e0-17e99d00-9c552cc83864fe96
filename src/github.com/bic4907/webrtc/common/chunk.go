@@ -6,7 +6,7 @@ import (
 )
 
 type BroadcastChunk struct {
-	BroadcastId 	string
-	CodecType       webrtc.RTPCodecType
-	Chunk  			*rtp.Packet
+	BroadcastId string
+	CodecType   webrtc.RTPCodecType
+	Chunk       *rtp.Packet
 }
