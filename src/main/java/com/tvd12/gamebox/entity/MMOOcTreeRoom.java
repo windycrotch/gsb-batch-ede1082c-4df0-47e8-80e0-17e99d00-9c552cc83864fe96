@@ -152,17 +152,7 @@ public class MMOOcTreeRoom extends MMORoom {
     public void removePlayer(Player player) {
         synchronized (this) {
             if (player instanceof MMOPlayer) {
-                MMOPlayer mmoPlayer = (MMOPlayer) player;
-                if (this.ocTree.contains(mmoPlayer)) {
-                    for (MMOPlayer nearbyPlayer : searchNearbyPlayers(mmoPlayer)) {
-                        MMOPlayer.unlink(mmoPlayer, nearbyPlayer);
-                    }
-                    this.ocTree.remove(mmoPlayer);
-                }
-                for (MMOPlayer nearbyPlayer : mmoPlayer.getNearbyPlayers()) {
-                    MMOPlayer.unlink(mmoPlayer, nearbyPlayer);
-                }
-                mmoPlayer.clearNearByPlayers();
+                this.ocTree.remove((MMOPlayer) player);
             }
             super.removePlayer(player);
         }

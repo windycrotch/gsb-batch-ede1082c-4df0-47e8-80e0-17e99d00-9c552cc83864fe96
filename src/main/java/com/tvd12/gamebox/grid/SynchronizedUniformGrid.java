@@ -61,6 +61,13 @@ public class SynchronizedUniformGrid<T extends PositionAware> extends UniformGri
     }
 
     @Override
+    public void searchAroundItemCell(T item, float range, List<T> matches) {
+        synchronized (this) {
+            super.searchAroundItemCell(item, range, matches);
+        }
+    }
+
+    @Override
     public int size() {
         synchronized (this) {
             return super.size();

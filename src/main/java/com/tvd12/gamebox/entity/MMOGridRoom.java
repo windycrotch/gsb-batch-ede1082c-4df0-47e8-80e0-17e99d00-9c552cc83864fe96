@@ -84,15 +84,12 @@ public class MMOGridRoom extends MMORoom {
     @Override
     public void removePlayer(Player player) {
         synchronized (this) {
-            MMOPlayer mmoPlayer = (MMOPlayer) player;
-            Cell cell = cellByPlayer.remove(player);
-            if (cell != null) {
-                cell.removePlayer(mmoPlayer);
-                if (!mmoPlayer.isInterestEnabled()) {
-                    removeFromNeighboringObservers(mmoPlayer, cell);
+            if (player instanceof MMOPlayer) {
+                Cell cell = cellByPlayer.remove(player);
+                if (cell != null) {
+                    cell.removePlayer((MMOPlayer) player);
                 }
             }
-            clearCurrentNearbyPlayers(mmoPlayer);
             super.removePlayer(player);
         }
     }
@@ -102,26 +99,6 @@ public class MMOGridRoom extends MMORoom {
             otherPlayer.removeNearByPlayer(player);
         }
         player.clearNearByPlayers();
-    }
-
-    private void removeFromNeighboringObservers(MMOPlayer player, Cell cell) {
-        final int endX = toCellOfInterestEnd(cell.cellX, maxCellX);
-        final int endY = toCellOfInterestEnd(cell.cellY, maxCellY);
-        final int endZ = toCellOfInterestEnd(cell.cellZ, maxCellZ);
-        final int startY = toCellOfInterestStart(cell.cellY);
-        final int startZ = toCellOfInterestStart(cell.cellZ);
-        for (int ix = toCellOfInterestStart(cell.cellX); ix <= endX; ++ix) {
-            for (int iy = startY; iy <= endY; ++iy) {
-                final int rowIndex = toCellRowIndex(ix, iy);
-                for (int iz = startZ; iz <= endZ; ++iz) {
-                    for (MMOPlayer observer : cells[rowIndex + iz].players) {
-                        if (observer.isInterestEnabled()) {
-                            observer.removeNearByPlayer(player);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private void addPlayerToCell(MMOPlayer player) {

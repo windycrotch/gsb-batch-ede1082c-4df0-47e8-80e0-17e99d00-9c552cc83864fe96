@@ -50,12 +50,7 @@ public class MMOUniformGridRoom extends MMORoom {
     public void removePlayer(Player player) {
         synchronized (this) {
             if (player instanceof MMOPlayer) {
-                MMOPlayer mmoPlayer = (MMOPlayer) player;
-                if (this.grid.contains(mmoPlayer)) {
-                    unlinkNearbyPlayers(mmoPlayer);
-                    this.grid.remove(mmoPlayer);
-                }
-                mmoPlayer.clearNearByPlayers();
+                this.grid.remove((MMOPlayer) player);
             }
             super.removePlayer(player);
         }
@@ -76,6 +71,11 @@ public class MMOUniformGridRoom extends MMORoom {
             oldNearbyPlayerBuffer.clear();
             this.grid.search(
                 player.getPosition(),
+                (float) this.distanceOfInterest,
+                oldNearbyPlayerBuffer
+            );
+            this.grid.searchAroundItemCell(
+                player,
                 (float) this.distanceOfInterest,
                 oldNearbyPlayerBuffer
             );
@@ -115,21 +115,6 @@ public class MMOUniformGridRoom extends MMORoom {
         }
     }
 
-    private void unlinkNearbyPlayers(MMOPlayer player) {
-        nearbyPlayerBuffer.clear();
-        this.grid.search(
-            player.getPosition(),
-            (float) this.distanceOfInterest,
-            nearbyPlayerBuffer
-        );
-        for (MMOPlayer nearbyPlayer : nearbyPlayerBuffer) {
-            MMOPlayer.unlink(player, nearbyPlayer);
-        }
-        for (MMOPlayer nearbyPlayer : player.getNearbyPlayers()) {
-            MMOPlayer.unlink(player, nearbyPlayer);
-        }
-    }
-
     private void unlinkIfOutOfRange(MMOPlayer player, MMOPlayer otherPlayer) {
         float range = (float) this.distanceOfInterest;
         if (player.getPosition().distanceSquare(otherPlayer.getPosition()) > range * range) {
@@ -144,6 +129,11 @@ public class MMOUniformGridRoom extends MMORoom {
         }
         synchronized (this) {
             long updateCount = ++nearbyUpdateCount;
+            // reconcile the grid with positions changed
+            // externally since the previous tick
+            for (MMOPlayer player : playerBuffer) {
+                this.grid.update(player);
+            }
             for (MMOPlayer player : playerBuffer) {
                 if (!player.isInterestEnabled()
                     || !isNearbyUpdateTurn(player, updateCount, nearbyUpdateIntervalTicks)

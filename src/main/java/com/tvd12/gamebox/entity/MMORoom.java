@@ -56,12 +56,31 @@ public class MMORoom extends NormalRoom {
 
         synchronized (this) {
             super.removePlayer(player);
+            removeFromNearbyPlayerLists((MMOPlayer) player);
             if (master == player) {
                 master = (playerManager.isEmpty())
                     ? null
                     : (MMOPlayer) playerManager.getFirstPlayer();
             }
         }
+    }
+
+    /**
+     * Removes a player from the nearby player lists of all remaining
+     * players and clears his own nearby player list, so that nobody
+     * keeps a stale reference to a player who has left the room.
+     *
+     * @param player the removed player
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    protected void removeFromNearbyPlayerLists(MMOPlayer player) {
+        playerManager.forEach(it -> {
+            MMOPlayer other = (MMOPlayer) it;
+            if (other.isInterestEnabled()) {
+                other.removeNearByPlayer(player);
+            }
+        });
+        player.clearNearByPlayers();
     }
 
     public boolean isEmpty() {
@@ -74,12 +93,14 @@ public class MMORoom extends NormalRoom {
 
     @SuppressWarnings("unchecked")
     public void update() {
-        playerManager.getPlayerList(playerBuffer);
-        try {
-            updatePlayers();
-            notifyUpdatedHandlers();
-        } finally {
-            playerBuffer.clear();
+        synchronized (this) {
+            playerManager.getPlayerList(playerBuffer);
+            try {
+                updatePlayers();
+                notifyUpdatedHandlers();
+            } finally {
+                playerBuffer.clear();
+            }
         }
     }
 

@@ -107,6 +107,37 @@ public class UniformGrid<T extends PositionAware> {
         return cellByItem.containsKey(item);
     }
 
+    /**
+     * Searches every item recorded in the cells that overlap the box
+     * extending {@code range} around the cell currently recording the item.
+     * Unlike {@link #search(Vec3, float, List)}, this method relies on the
+     * recorded cell instead of the item's current position, so it still
+     * finds the item's old neighbors when the position was changed
+     * externally before the grid was updated. The returned items are not
+     * filtered by distance.
+     *
+     * @param item the item to search around
+     * @param range the range extending around the item's recorded cell
+     * @param matches the output list of found items, may contain duplicates
+     */
+    public void searchAroundItemCell(T item, float range, List<T> matches) {
+        CellKey cell = cellByItem.get(item);
+        if (cell == null) {
+            return;
+        }
+        int cellRange = (int) Math.ceil(range / cellSize) + 1;
+        for (int x = cell.x - cellRange; x <= cell.x + cellRange; ++x) {
+            for (int y = cell.y - cellRange; y <= cell.y + cellRange; ++y) {
+                for (int z = cell.z - cellRange; z <= cell.z + cellRange; ++z) {
+                    Set<T> items = itemsByCell.get(new CellKey(x, y, z));
+                    if (items != null) {
+                        matches.addAll(items);
+                    }
+                }
+            }
+        }
+    }
+
     public int size() {
         return cellByItem.size();
     }
