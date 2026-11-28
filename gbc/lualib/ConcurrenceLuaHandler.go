@@ -1,3 +1,11 @@
+//go:build ignorego
+// +build ignorego
+
+// This file depends on gopher-lua/gopher-luar, which are not vendored and
+// cannot be fetched in the offline build environment. It is excluded from
+// normal builds/tests via the "ignorego" constraint. Remove the constraint
+// once those modules are available again.
+
 package lualib
 
 import (

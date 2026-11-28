@@ -1,6 +1,6 @@
 // MIT License
 //
-// Copyright (conn) 2018 dualface
+// Copyright (c) 2018 dualface
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -27,7 +27,7 @@ import (
     "strings"
     "sync"
 
-    "github.com/dualface/go-cli-colorlog"
+    clog "github.com/dualface/go-cli-colorlog"
     "github.com/dualface/go-gbc/gbc"
 )
 
@@ -36,16 +36,20 @@ type (
         DefaultGroup *BasicConnectionGroup
 
         onConnectFunc gbc.OnConnectFunc
-        groups        map[gbc.ConnectionGroup]bool
-        quit          chan int
-        mutex         *sync.Mutex
+
+        mu     sync.Mutex
+        groups map[gbc.ConnectionGroup]bool
+
+        stopOnce sync.Once
+        stop     chan struct{}
     }
 )
 
 func NewBasicConnectionManager() *BasicConnectionManager {
     cm := &BasicConnectionManager{
         DefaultGroup: NewBasicConnectionGroup("incoming", nil),
-        mutex:        &sync.Mutex{},
+        groups:       make(map[gbc.ConnectionGroup]bool),
+        stop:         make(chan struct{}),
     }
     return cm
 }
@@ -59,41 +63,61 @@ func (cm *BasicConnectionManager) OnConnect(f gbc.OnConnectFunc) {
 func (cm *BasicConnectionManager) Start(l net.Listener) (err error) {
     clog.PrintInfo("listening at: %s", l.Addr().String())
 
+    cm.mu.Lock()
     cm.groups = make(map[gbc.ConnectionGroup]bool)
-    cm.quit = make(chan int)
+    cm.stop = make(chan struct{})
+    cm.stopOnce = sync.Once{}
+    stop := cm.stop
+    cm.mu.Unlock()
 
     // handle connect
-    cm.DefaultGroup.Start()
+    if err = cm.DefaultGroup.Start(); err != nil {
+        return err
+    }
     go cm.startAcceptConnect(l)
 
-    // waiting for quit
-loop:
-    for {
-        select {
-        case <-cm.quit:
-            break loop
-        }
-    }
+    // block until Stop is called
+    <-stop
 
-    // stop accept new connect
+    // stop accepting new connections
     l.Close()
 
-    // close all groups and clear
-    for group := range cm.groups {
+    // close all groups and clear; group Close is idempotent
+    cm.mu.Lock()
+    groups := cm.groups
+    cm.groups = make(map[gbc.ConnectionGroup]bool)
+    cm.mu.Unlock()
+
+    for group := range groups {
         group.Close()
     }
-    cm.groups = make(map[gbc.ConnectionGroup]bool)
+    // the default group owns every accepted connection
+    cm.DefaultGroup.Close()
 
     clog.PrintInfo("closed")
-    return
+    return nil
 }
 
+// Stop is idempotent: repeated or concurrent calls never panic or block.
 func (cm *BasicConnectionManager) Stop() {
-    if cm.quit != nil {
-        cm.quit <- 1
-        close(cm.quit)
-        cm.quit = nil
-    }
+    cm.stopOnce.Do(func() {
+        close(cm.stop)
+    })
+}
+
+// AddGroup registers an additional group whose lifecycle is tied to the
+// manager. Safe to call concurrently with shutdown.
+func (cm *BasicConnectionManager) AddGroup(group gbc.ConnectionGroup) {
+    cm.mu.Lock()
+    cm.groups[group] = true
+    cm.mu.Unlock()
+}
+
+// RemoveGroup detaches a previously registered group without closing it.
+func (cm *BasicConnectionManager) RemoveGroup(group gbc.ConnectionGroup) {
+    cm.mu.Lock()
+    delete(cm.groups, group)
+    cm.mu.Unlock()
 }
 
 // private
@@ -102,9 +126,11 @@ func (cm *BasicConnectionManager) startAcceptConnect(l net.Listener) {
     for {
         rawConn, err := l.Accept()
         if err != nil {
-            if !strings.Contains(err.Error(), "use of closed network connection") {
-                clog.PrintWarn(err.Error())
+            if strings.Contains(err.Error(), "use of closed network connection") ||
+                strings.Contains(err.Error(), "operation was aborted") {
+                return
             }
+            clog.PrintWarn(err.Error())
             continue
         }
 
@@ -114,7 +140,11 @@ func (cm *BasicConnectionManager) startAcceptConnect(l net.Listener) {
         } else {
             conn = cm.onConnectFunc(rawConn)
         }
-        cm.DefaultGroup.Add(conn)
+        if err := cm.DefaultGroup.Add(conn); err != nil {
+            // group already closed during shutdown: reject the connection
+            rawConn.Close()
+            return
+        }
         conn.Start()
     }
 }

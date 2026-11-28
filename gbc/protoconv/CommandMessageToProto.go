@@ -1,3 +1,9 @@
+//go:build ignorego
+// +build ignorego
+
+// Excluded from offline builds: requires golang/protobuf, which is not
+// vendored or fetchable in the offline build environment.
+
 package protoconv
 
 import (

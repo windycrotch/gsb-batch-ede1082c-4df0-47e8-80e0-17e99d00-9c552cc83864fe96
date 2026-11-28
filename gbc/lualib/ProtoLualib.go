@@ -1,3 +1,9 @@
+//go:build ignorego
+// +build ignorego
+
+// Excluded from offline builds: requires golang/protobuf and
+// gopher-lua/gopher-luar, which are not vendored or fetchable here.
+
 package lualib
 
 import (

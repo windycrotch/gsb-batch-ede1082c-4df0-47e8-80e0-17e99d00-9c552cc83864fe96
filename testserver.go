@@ -30,7 +30,7 @@ import (
     "os/signal"
     "time"
 
-    "github.com/dualface/go-cli-colorlog"
+    clog "github.com/dualface/go-cli-colorlog"
     "github.com/dualface/go-gbc/gbc"
     "github.com/dualface/go-gbc/gbc/impl"
 )
