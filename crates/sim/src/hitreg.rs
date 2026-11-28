@@ -23,7 +23,14 @@
 //! the hit: one frame, however many notes the cursor took in it. There the
 //! header names more hits than there are flags, and [`judge`] hands the
 //! difference to the notes a flagged moment's cursor also covered (see
-//! [`marks_moments`]).
+//! [`marks_moments`]). The hand-out is not a separate pass bolted on after
+//! attribution: cursor-guided reattribution and the hand-out share one
+//! `Attribution` state and settle together (see `judge_flags`), so a note
+//! the header's hits reach is the same note every consumer reads.
+//!
+//! The one-frame-per-hit recorder (20260517 on) keeps that: its flagged
+//! frames equal the header's hits, so the hand-out has nothing to add and
+//! never inflates a newer run.
 
 use rhythia_formats::map::Note;
 use rhythia_formats::rhr::{Frame, Origin, Replay, V_BEATMAP_HASH, V_INT32_TIME};
@@ -61,8 +68,11 @@ pub fn hit_window_ms(replay: &Replay) -> f64 {
     // from the window (the error histogram in analysis.rs), and an infinite
     // or gigantic one turns a forged header into a capacity-overflow panic
     // or an out-of-memory abort that no Result can carry. 4x covers every
-    // speed the game offers with room to spare.
-    let speed = f64::from(replay.speed).clamp(0.01, 4.0);
+    // speed the game offers with room to spare. NaN is caught first:
+    // `f64::clamp` propagates it, and a NaN window would silently poison
+    // every comparison the attribution makes.
+    let raw = f64::from(replay.speed);
+    let speed = if raw.is_nan() { 1.0 } else { raw.clamp(0.01, 4.0) };
     BASE_HIT_WINDOW_MS * speed
 }
 
@@ -205,18 +215,21 @@ fn stamp_slack_ms(replay: &Replay) -> f64 {
 
 /// A `.rhr`: the flags against the notes, and for an older recording the
 /// hits its flags stand for beyond the first (see [`marks_moments`]).
+///
+/// Cursor-guided reattribution and the hand-out of an older recording's
+/// remaining hits run in ONE attribution (`Attribution::settle`): the
+/// hand-out is not appended after the timing walk, and its notes take
+/// part in reattribution's next pass, so a replay settles on a single set
+/// of verdicts no matter how the passes would have ordered apart.
 fn judge_flags(replay: &Replay, notes: &[Note]) -> MatchOutcome {
     let window_ms = hit_window_ms(replay);
     let slack_ms = stamp_slack_ms(replay);
-    let mut outcome = match_hits_inner(notes, &replay.frames, window_ms, slack_ms, true);
-    if marks_moments(replay) {
-        let named = u32::try_from(replay.hits).unwrap_or(0);
-        let missing = named.saturating_sub(outcome.derived_hits());
-        if missing > 0 {
-            share_flags(&mut outcome, notes, &replay.frames, window_ms, missing);
-        }
-    }
-    outcome
+    // Only an older recording names more hits than its flags: there the
+    // header is the ceiling the hand-out may reach. The one-frame-per-hit
+    // recorder flags every hit already, so it never gets a ceiling to
+    // reach and cannot be inflated.
+    let header_hits = marks_moments(replay).then_some(i64::from(replay.hits));
+    attribute(notes, &replay.frames, window_ms, slack_ms, true, header_hits)
 }
 
 /// How far outside a note's hit area a flagged moment's cursor may sit and
@@ -227,63 +240,360 @@ fn judge_flags(replay: &Replay, notes: &[Note]) -> MatchOutcome {
 /// outside.
 const SHARED_FLAG_TOLERANCE: f32 = 0.002;
 
-/// Older recordings only: gives the hits the header names beyond the flags
-/// to the notes a flagged moment took along.
+/// A note arms at its chart time: a flag may precede its true note only by
+/// the replay's ~17 ms frame-stamp quantization (module docs), never by the
+/// full window. Shared by cursor-guided reattribution and the hand-out.
+const EARLY_SLACK_MS: f64 = 17.0;
+
+/// The working state of attributing one replay's flags to its notes.
 ///
-/// A note qualifies when a flagged frame lies inside its window, from the
-/// note's own time on, with the cursor on the note: that is the moment the
-/// game hit it, together with the note the flag was matched to. No more
-/// than `missing` are ever added, so the header's count is the ceiling;
-/// fewer are added when the flags cannot account for it, and the totals
-/// then stay short of the header for the integrity check to see.
-///
-/// More notes can qualify than hits are missing: a frame is stamped a
-/// moment after its hit was judged, so a flag right at a note's own time
-/// may have been judged before the note could be hit. The notes covered
-/// latest after their own time are therefore taken first. Which note of
-/// such a group was the miss stays an estimate: 35 newer runs rewritten
-/// the older way (flags of one moment merged into one) had 1658 hits to
-/// hand out, and 122 of them went to a miss next to the note that was hit.
-/// The totals came out right in every one. Most files leave no choice at
-/// all (as many notes qualify as hits are missing).
-fn share_flags(
-    outcome: &mut MatchOutcome,
-    notes: &[Note],
-    frames: &[Frame],
+/// [`Self::walk`] makes the order-preserving first guess; [`Self::reattribute`]
+/// refines it with the recorded cursor (Phases 2 and 3); [`Self::supplement`]
+/// hands an older recording's hits beyond its flags to notes a flagged
+/// moment's cursor covered; [`Self::settle`] runs reattribution and the
+/// hand-out to a common fixed point.
+struct Attribution<'a> {
+    notes: &'a [Note],
     window_ms: f64,
-    missing: u32,
-) {
-    let bound = cursor_bound(notes);
-    let flags: Vec<&Frame> = frames.iter().filter(|f| f.hit).collect();
-    // (how long after the note's time, note, the flag's stamp)
-    let mut taken_along: Vec<(f64, usize, f64)> = Vec::new();
-    for (ni, note) in notes.iter().enumerate() {
-        if outcome.results[ni].hit {
-            continue;
-        }
-        let t = note.time_ms as f64;
-        let soonest = flags
+    late_ms: f64,
+    bound: f32,
+    cursor_guided: bool,
+    /// The flagged frames as (stamp, cursor); index-addressed so a swap
+    /// can never alias two flags that share a stamp.
+    flag_frames: Vec<(f64, f32, f32)>,
+    results: Vec<NoteResult>,
+    /// Which flag frame each hit note owns. A handed-out note owns none:
+    /// it is hit at a moment a flag already stands for, not by a frame of
+    /// its own, so two notes never own the same flag index.
+    flag_of: Vec<Option<usize>>,
+    orphan_flags: u32,
+}
+
+impl<'a> Attribution<'a> {
+    /// The monotonic two-pointer walk: each flag goes to the earliest note
+    /// it can still reach, and a flag too late for every note stays
+    /// unclaimed (an orphan) instead of stalling the pointer.
+    fn walk(
+        notes: &'a [Note],
+        frames: &[Frame],
+        window_ms: f64,
+        late_ms: f64,
+        cursor_guided: bool,
+    ) -> Self {
+        let flag_frames: Vec<(f64, f32, f32)> = frames
             .iter()
-            .filter(|f| f.ms >= t && f.ms - t <= window_ms)
-            .filter(|f| covers_within(f.x, f.y, note, bound, SHARED_FLAG_TOLERANCE))
-            .map(|f| f.ms)
-            .min_by(f64::total_cmp);
-        if let Some(ms) = soonest {
-            taken_along.push((ms - t, ni, ms));
+            .filter(|f| f.hit)
+            .map(|f| (f.ms, f.x, f.y))
+            .collect();
+        let flags: Vec<f64> = flag_frames.iter().map(|f| f.0).collect();
+
+        let mut results: Vec<NoteResult> = (0..notes.len())
+            .map(|i| NoteResult {
+                note_index: i,
+                hit: false,
+                hit_ms: None,
+            })
+            .collect();
+
+        let mut orphan_flags = 0u32;
+        let mut fi = 0usize;
+        let mut flag_of: Vec<Option<usize>> = vec![None; notes.len()];
+
+        for (ni, note) in notes.iter().enumerate() {
+            let note_ms = note.time_ms as f64;
+            // A flag more than `window_ms` before this note can never match
+            // it or any later note, so orphan it instead of stalling
+            // (rhr2mp4 bug).
+            while fi < flags.len() && flags[fi] < note_ms - window_ms {
+                orphan_flags += 1;
+                fi += 1;
+            }
+            // The loop above left no flag more than the window early.
+            if fi < flags.len() && flags[fi] - note_ms <= late_ms {
+                results[ni].hit = true;
+                results[ni].hit_ms = Some(flags[fi]);
+                flag_of[ni] = Some(fi);
+                fi += 1;
+            }
+        }
+        // Flags left after the last note matched nothing.
+        orphan_flags += (flags.len() - fi) as u32;
+
+        Attribution {
+            notes,
+            window_ms,
+            late_ms,
+            bound: cursor_bound(notes),
+            cursor_guided,
+            flag_frames,
+            results,
+            flag_of,
+            orphan_flags,
         }
     }
-    taken_along.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    for &(_, ni, ms) in taken_along.iter().take(missing as usize) {
-        outcome.results[ni].hit = true;
-        outcome.results[ni].hit_ms = Some(ms);
+
+    fn derived_hits(&self) -> u32 {
+        self.results.iter().filter(|r| r.hit).count() as u32
+    }
+
+    /// Phases 2 and 3: moves flags to the notes the recorded cursor was
+    /// actually on. Totals never change (Phase 2 trades a hit for a miss
+    /// between two notes; Phase 3 swaps the flags of two hit notes), and
+    /// no two notes ever own the same flag index. Returns true when a
+    /// flag changed hands.
+    ///
+    /// Both phases run every call (no `||` short-circuit): Phase 3 may
+    /// make a swap Phase 2 would not have found from the earlier binding,
+    /// so skipping it for a Phase 2 change would delay that by a round.
+    fn reattribute(&mut self) -> bool {
+        let misses = self.reattribute_misses();
+        let hits = self.untangle_hits();
+        misses || hits
+    }
+
+    /// Phase 2: a flag moves from its note to a missed neighbour when the
+    /// cursor covered the missed note's hit area and NOT the attributed
+    /// one. Timing alone cannot tell near-simultaneous notes apart.
+    fn reattribute_misses(&mut self) -> bool {
+        if !self.cursor_guided {
+            return false;
+        }
+        let mut any = false;
+        // A mis-shifted CHAIN (every flag one note early) unravels one link
+        // per pass, from the tail backwards, so run to convergence. Each
+        // swap strictly increases the number of cursor-consistent hits, so
+        // this terminates within one pass per note; the cap is a backstop.
+        let passes = self.notes.len().max(1);
+        for _pass in 0..passes {
+            let mut changed = false;
+            for mi in 0..self.results.len() {
+                if self.results[mi].hit {
+                    continue;
+                }
+                let miss_note = &self.notes[mi];
+                let miss_t = miss_note.time_ms as f64;
+                for hi in 0..self.results.len() {
+                    if !self.results[hi].hit {
+                        continue;
+                    }
+                    let Some(fidx) = self.flag_of[hi] else { continue };
+                    let (fm, fx, fy) = self.flag_frames[fidx];
+                    if fm - miss_t > self.late_ms || miss_t - fm > EARLY_SLACK_MS {
+                        continue;
+                    }
+                    // Only when the cursor is unambiguous: inside the missed
+                    // note's area, outside the attributed one's.
+                    if covers(fx, fy, miss_note, self.bound)
+                        && !covers(fx, fy, &self.notes[hi], self.bound)
+                    {
+                        self.results[mi].hit = true;
+                        self.results[mi].hit_ms = Some(fm);
+                        self.flag_of[mi] = Some(fidx);
+                        self.results[hi].hit = false;
+                        self.results[hi].hit_ms = None;
+                        self.flag_of[hi] = None;
+                        changed = true;
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        any
+    }
+
+    /// Phase 3: two hit notes can have swapped flags when the player
+    /// touched them in the OPPOSITE of chart order (routine on
+    /// near-simultaneous doubles). Swap a pair when the crossed assignment
+    /// matches the cursor strictly better; totals cannot change.
+    fn untangle_hits(&mut self) -> bool {
+        if !self.cursor_guided {
+            return false;
+        }
+        let mut any = false;
+        for _pass in 0..4 {
+            let mut changed = false;
+            for i in 0..self.results.len() {
+                if !self.results[i].hit {
+                    continue;
+                }
+                for j in (i + 1)..self.results.len() {
+                    // Re-read every iteration: a swap below moves note i
+                    // onto a different flag (a stale binding would hand the
+                    // SAME flag to two notes on 3-note clusters).
+                    let Some(fi) = self.flag_of[i] else { break };
+                    let dt = self.notes[j].time_ms - self.notes[i].time_ms;
+                    if dt as f64 > self.window_ms {
+                        break;
+                    }
+                    if !self.results[j].hit {
+                        continue;
+                    }
+                    let Some(fj) = self.flag_of[j] else { continue };
+                    let (fmi, xi, yi) = self.flag_frames[fi];
+                    let (fmj, xj, yj) = self.flag_frames[fj];
+                    // Both flags must be plausible for the OTHER note.
+                    let ti = self.notes[i].time_ms as f64;
+                    let tj = self.notes[j].time_ms as f64;
+                    if fmj - ti > self.late_ms
+                        || ti - fmj > EARLY_SLACK_MS
+                        || fmi - tj > self.late_ms
+                        || tj - fmi > EARLY_SLACK_MS
+                    {
+                        continue;
+                    }
+                    let straight = usize::from(covers(xi, yi, &self.notes[i], self.bound))
+                        + usize::from(covers(xj, yj, &self.notes[j], self.bound));
+                    let crossed = usize::from(covers(xj, yj, &self.notes[i], self.bound))
+                        + usize::from(covers(xi, yi, &self.notes[j], self.bound));
+                    if crossed > straight {
+                        self.results[i].hit_ms = Some(fmj);
+                        self.results[j].hit_ms = Some(fmi);
+                        self.flag_of[i] = Some(fj);
+                        self.flag_of[j] = Some(fi);
+                        changed = true;
+                        any = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        any
+    }
+
+    /// Older recordings only: gives up to `missing` of the header's hits
+    /// that no flag reached to notes a flagged moment's cursor covered.
+    ///
+    /// A note qualifies when a flagged frame lies inside its window, from
+    /// the note's own time on, with the cursor on the note: that is the
+    /// moment the game hit it, together with the note the flag was matched
+    /// to. A note the cursor was not on never qualifies, however many hits
+    /// the header names. `missing` is the header's count less the hits
+    /// attribution already found, so the header stays the ceiling; fewer
+    /// are added when the flags cannot account for it and the totals then
+    /// stay short of the header for the integrity check to see.
+    ///
+    /// More notes can qualify than hits are missing: a frame is stamped a
+    /// moment after its hit was judged, so a flag right at a note's own
+    /// time may have been judged before the note could be hit. The notes
+    /// covered latest after their own time are therefore taken first.
+    /// Which note of such a group was the miss stays an estimate: 35 newer
+    /// runs rewritten the older way (flags of one moment merged into one)
+    /// had 1658 hits to hand out, and 122 of them went to a miss next to
+    /// the note that was hit. The totals came out right in every one. Most
+    /// files leave no choice at all (as many notes qualify as hits are
+    /// missing).
+    ///
+    /// Returns true when any note was handed a hit.
+    fn supplement(&mut self, missing: u32) -> bool {
+        if missing == 0 {
+            return false;
+        }
+        let mut taken_along: Vec<(f64, usize, f64)> = Vec::new();
+        for (ni, note) in self.notes.iter().enumerate() {
+            if self.results[ni].hit {
+                continue;
+            }
+            let t = note.time_ms as f64;
+            let soonest = self
+                .flag_frames
+                .iter()
+                .filter(|f| f.0 >= t && f.0 - t <= self.window_ms)
+                .filter(|f| {
+                    covers_within(f.1, f.2, note, self.bound, SHARED_FLAG_TOLERANCE)
+                })
+                .map(|f| f.0)
+                .min_by(f64::total_cmp);
+            if let Some(ms) = soonest {
+                taken_along.push((ms - t, ni, ms));
+            }
+        }
+        taken_along.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut added = false;
+        for &(_, ni, ms) in taken_along.iter().take(missing as usize) {
+            self.results[ni].hit = true;
+            self.results[ni].hit_ms = Some(ms);
+            added = true;
+        }
+        added
+    }
+
+    /// Runs reattribution and the hand-out to a common fixed point:
+    /// reattribute, hand out what the header still names beyond the hits
+    /// found, and reattribute again now that those notes are hit, until
+    /// neither changes the state.
+    ///
+    /// The hand-out only ever looks at notes reattribution left unhit, and
+    /// reattribution never changes the hit total, so the total can only
+    /// climb toward the header's count and never past it. Reattribution
+    /// strictly raises the number of hits whose owned flag the cursor
+    /// covers (bounded by the note count), and the hand-out adds at most
+    /// all the coverable notes in one call (bounded likewise), so the loop
+    /// terminates; the cap is a backstop for pathological inputs.
+    fn settle(&mut self, header_hits: Option<i64>) {
+        let named = header_hits
+            .and_then(|h| u32::try_from(h.max(0)).ok())
+            .unwrap_or(0);
+        let cap = 2 * self.notes.len() + 8;
+        for _ in 0..cap {
+            let mut changed = self.reattribute();
+            if named > 0 {
+                let missing = named.saturating_sub(self.derived_hits());
+                changed |= self.supplement(missing);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn into_outcome(self) -> MatchOutcome {
+        MatchOutcome {
+            results: self.results,
+            orphan_flags: self.orphan_flags,
+        }
     }
 }
 
+/// The shared entry point behind [`judge`] and [`match_hits`]: walk, then
+/// settle reattribution (and, when `header_hits` names a ceiling, the
+/// older recording's hand-out) together. A newer recording passes
+/// `header_hits = None`, so the hand-out never runs and one frame stays
+/// one hit.
+fn attribute(
+    notes: &[Note],
+    frames: &[Frame],
+    window_ms: f64,
+    late_slack_ms: f64,
+    cursor_guided: bool,
+    header_hits: Option<i64>,
+) -> MatchOutcome {
+    let mut a = Attribution::walk(
+        notes,
+        frames,
+        window_ms,
+        window_ms + late_slack_ms,
+        cursor_guided,
+    );
+    a.settle(header_hits);
+    a.into_outcome()
+}
+
 /// Aligns flagged frames to notes with a monotonic two-pointer walk,
-/// then refines the attribution with the recorded cursor (see Phase 2
-/// below). Notes must be sorted by time (Map guarantees this).
+/// then refines the attribution with the recorded cursor. Notes must be
+/// sorted by time (Map guarantees this).
+///
+/// The match has no header to reach, so no hand-out runs: this reads a
+/// plain `.rhr` the same for a newer and an older recorder. Consumers that
+/// need an older recording's hits beyond its flags go through [`judge`],
+/// which knows the header.
 pub fn match_hits(notes: &[Note], frames: &[Frame], window_ms: f64) -> MatchOutcome {
-    match_hits_inner(notes, frames, window_ms, 0.0, true)
+    attribute(notes, frames, window_ms, 0.0, true, None)
 }
 
 /// Timing-only matching, no cursor-guided reattribution. Use when the
@@ -292,177 +602,7 @@ pub fn match_hits(notes: &[Note], frames: &[Frame], window_ms: f64) -> MatchOutc
 /// attributions against geometry the player never saw can invert the
 /// detected axis.
 pub fn match_hits_timing_only(notes: &[Note], frames: &[Frame], window_ms: f64) -> MatchOutcome {
-    match_hits_inner(notes, frames, window_ms, 0.0, false)
-}
-
-/// `late_slack_ms` widens the late edge of the window only (see
-/// [`stamp_slack_ms`]); a flag never gets to be earlier for it.
-fn match_hits_inner(
-    notes: &[Note],
-    frames: &[Frame],
-    window_ms: f64,
-    late_slack_ms: f64,
-    cursor_guided: bool,
-) -> MatchOutcome {
-    let late_ms = window_ms + late_slack_ms;
-    let flag_frames: Vec<(f64, f32, f32)> = frames
-        .iter()
-        .filter(|f| f.hit)
-        .map(|f| (f.ms, f.x, f.y))
-        .collect();
-    let flags: Vec<f64> = flag_frames.iter().map(|f| f.0).collect();
-
-    let mut results: Vec<NoteResult> = (0..notes.len())
-        .map(|i| NoteResult {
-            note_index: i,
-            hit: false,
-            hit_ms: None,
-        })
-        .collect();
-
-    let mut orphan_flags = 0u32;
-    let mut fi = 0usize;
-    // Which flag frame each hit note owns. Phase 2 swaps move the INDEX,
-    // so the cursor lookup can never alias two flags with equal stamps.
-    let mut flag_of: Vec<Option<usize>> = vec![None; notes.len()];
-
-    for (ni, note) in notes.iter().enumerate() {
-        let note_ms = note.time_ms as f64;
-        // A flag more than `window_ms` before this note can never match it
-        // or any later note, so orphan it instead of stalling (rhr2mp4 bug).
-        while fi < flags.len() && flags[fi] < note_ms - window_ms {
-            orphan_flags += 1;
-            fi += 1;
-        }
-        // The loop above left no flag more than the window early.
-        if fi < flags.len() && flags[fi] - note_ms <= late_ms {
-            results[ni].hit = true;
-            results[ni].hit_ms = Some(flags[fi]);
-            flag_of[ni] = Some(fi);
-            fi += 1;
-        }
-    }
-    // Flags left after the last note matched nothing.
-    orphan_flags += (flags.len() - fi) as u32;
-
-    // Phase 2: cursor-guided reattribution. Timing alone cannot tell
-    // near-simultaneous notes apart, and the earliest-note rule above
-    // sometimes hands a flag to the WRONG one: the analyzer then paints
-    // a hit box the cursor never touched and a miss box it sat inside.
-    // The flag frame recorded the cursor, so use it: a flag moves from
-    // its note to a missed neighbour when the cursor covered the missed
-    // note's hit area and NOT the attributed one. Totals never change:
-    // each swap trades one hit and one miss between two notes.
-    //
-    // A note arms at its chart time: a flag may precede its true note
-    // only by the replay's ~17 ms frame-stamp quantization (module docs),
-    // never by the full window. Otherwise a cursor parked on a
-    // soon-future note's cell steals flags and manufactures impossible
-    // early hits (negative timing errors).
-    const EARLY_SLACK_MS: f64 = 17.0;
-    let bound = cursor_bound(notes);
-    // A mis-shifted CHAIN (every flag one note early) unravels one link
-    // per pass, from the tail backwards, so run to convergence. Each
-    // swap strictly increases the number of cursor-consistent hits, so
-    // this terminates within one pass per note; the cap is a backstop.
-    let passes = if cursor_guided { notes.len().max(1) } else { 0 };
-    for _pass in 0..passes {
-        let mut changed = false;
-        for mi in 0..results.len() {
-            if results[mi].hit {
-                continue;
-            }
-            let miss_note = &notes[mi];
-            let miss_t = miss_note.time_ms as f64;
-            for hi in 0..results.len() {
-                if !results[hi].hit {
-                    continue;
-                }
-                let Some(fidx) = flag_of[hi] else { continue };
-                let (fm, fx, fy) = flag_frames[fidx];
-                if fm - miss_t > late_ms || miss_t - fm > EARLY_SLACK_MS {
-                    continue;
-                }
-                // Only when the cursor is unambiguous: inside the missed
-                // note's area, outside the attributed one's.
-                if covers(fx, fy, miss_note, bound) && !covers(fx, fy, &notes[hi], bound) {
-                    results[mi].hit = true;
-                    results[mi].hit_ms = Some(fm);
-                    flag_of[mi] = Some(fidx);
-                    results[hi].hit = false;
-                    results[hi].hit_ms = None;
-                    flag_of[hi] = None;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Phase 3: hit<->hit untangling. Two hit notes can have swapped
-    // flags when the player touched them in the OPPOSITE of chart order
-    // (routine on near-simultaneous doubles): the order-preserving walk
-    // then pins each flag to the wrong note and every verdict dot lands
-    // outside its box. Swap a pair when the crossed assignment matches
-    // the cursor strictly better; totals cannot change (both stay hits).
-    if cursor_guided {
-        for _pass in 0..4 {
-            let mut changed = false;
-            for i in 0..results.len() {
-                if !results[i].hit {
-                    continue;
-                }
-                for j in (i + 1)..results.len() {
-                    // Re-read every iteration: a swap below moves note i
-                    // onto a different flag (a stale binding would hand
-                    // the SAME flag to two notes on 3-note clusters).
-                    let Some(fi) = flag_of[i] else { break };
-                    let dt = notes[j].time_ms - notes[i].time_ms;
-                    if dt as f64 > window_ms {
-                        break;
-                    }
-                    if !results[j].hit {
-                        continue;
-                    }
-                    let Some(fj) = flag_of[j] else { continue };
-                    let (fmi, xi, yi) = flag_frames[fi];
-                    let (fmj, xj, yj) = flag_frames[fj];
-                    // Both flags must be plausible for the OTHER note.
-                    let ti = notes[i].time_ms as f64;
-                    let tj = notes[j].time_ms as f64;
-                    if fmj - ti > late_ms
-                        || ti - fmj > EARLY_SLACK_MS
-                        || fmi - tj > late_ms
-                        || tj - fmi > EARLY_SLACK_MS
-                    {
-                        continue;
-                    }
-                    let straight = usize::from(covers(xi, yi, &notes[i], bound))
-                        + usize::from(covers(xj, yj, &notes[j], bound));
-                    let crossed = usize::from(covers(xj, yj, &notes[i], bound))
-                        + usize::from(covers(xi, yi, &notes[j], bound));
-                    if crossed > straight {
-                        results[i].hit_ms = Some(fmj);
-                        results[j].hit_ms = Some(fmi);
-                        flag_of[i] = Some(fj);
-                        flag_of[j] = Some(fi);
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-
-    MatchOutcome {
-        results,
-        orphan_flags,
-    }
+    attribute(notes, frames, window_ms, 0.0, false, None)
 }
 
 #[cfg(test)]
@@ -947,5 +1087,111 @@ mod tests {
             hits: vec![],
         };
         assert!(!marks_moments(&converted));
+    }
+
+    #[test]
+    fn a_newer_recording_is_never_inflated_by_a_forged_header() {
+        // The per-hit recorder writes one flag per hit; a header naming
+        // more hits than there are flags cannot be met by the hand-out.
+        let notes = [note_at(1000, 1.0, 1.0), note_at(1005, 1.0, 1.0)];
+        let frames = vec![frame_at(1010.0, 0.0, 0.0, true)];
+        let newer = judge(&run(NEWER, 2, frames), &notes);
+        assert_eq!(hits_of(&newer), [true, false]);
+        assert_eq!(
+            newer.derived_hits(),
+            1,
+            "a newer recording keeps one frame per hit"
+        );
+    }
+
+    #[test]
+    fn reattribution_moves_a_flag_before_the_hand_out_fills_the_note_it_left() {
+        // Two flagged moments, three notes: the timing walk gives the flag
+        // at 1012 to the right note B, but the cursor that moment was on
+        // the left and only covers C. Cursor-guided reattribution moves it
+        // to C, leaving B unhit; the hand-out then gives B the other
+        // moment, which the cursor also covered. One attribution, one set
+        // of verdicts, totals equal to the header.
+        let notes = [
+            note_at(1000, 0.0, 1.0), // A, left
+            note_at(1005, 2.0, 1.0), // B, right
+            note_at(1010, 0.0, 1.0), // C, left
+        ];
+        let frames = vec![
+            frame_at(1008.0, 1.0, 0.0, true), // cursor right
+            frame_at(1012.0, -1.0, 0.0, true), // cursor left
+        ];
+        let outcome = judge(&run(OLDER, 3, frames.clone()), &notes);
+        assert_eq!(hits_of(&outcome), [true, true, true]);
+        assert_eq!(outcome.derived_hits(), 3);
+        // C took the moment the cursor was on; B was filled from the other.
+        assert_eq!(outcome.results[2].hit_ms, Some(1012.0));
+        assert_eq!(outcome.results[1].hit_ms, Some(1008.0));
+        // A repeat settles the same way: the fixed point is stable.
+        let again = judge(&run(OLDER, 3, frames), &notes);
+        assert_eq!(hits_of(&again), hits_of(&outcome));
+        for (a, b) in again.results.iter().zip(&outcome.results) {
+            assert_eq!(a.hit_ms, b.hit_ms);
+        }
+    }
+
+    #[test]
+    fn the_hand_out_stops_at_the_header_and_reports_the_shortfall() {
+        // Three notes fall under one flagged moment's cursor, but the
+        // header names only two hits: the flag's own note and one taken
+        // along. A header naming four cannot conjure a fourth hit.
+        let notes = [
+            note_at(1000, 1.0, 1.0),
+            note_at(1005, 1.0, 1.0),
+            note_at(1008, 1.0, 1.0),
+        ];
+        let frames = vec![frame_at(1010.0, 0.0, 0.0, true)];
+        let four = judge(&run(OLDER, 4, frames.clone()), &notes);
+        assert_eq!(four.derived_hits(), 3, "all three notes are coverable");
+        let five = judge(&run(OLDER, 5, frames), &notes);
+        assert_eq!(
+            five.derived_hits(),
+            3,
+            "more hits than notes cannot add any"
+        );
+    }
+
+    #[test]
+    fn judge_is_stable_run_to_run_and_twice_on_the_same_run() {
+        let notes = [
+            note_at(1000, 0.0, 1.0),
+            note_at(1004, 2.0, 1.0),
+            note_at(1009, 0.0, 1.0),
+            note_at(2000, 1.0, 1.0),
+        ];
+        let frames = vec![
+            frame_at(1008.0, 1.0, 0.0, true),
+            frame_at(1011.0, -1.0, 0.0, true),
+            frame_at(2003.0, 0.0, 0.0, true),
+        ];
+        let once = judge(&run(OLDER, 4, frames.clone()), &notes);
+        let twice = judge(&run(OLDER, 4, frames.clone()), &notes);
+        let three = judge(&run(OLDER, 4, frames), &notes);
+        let shape = |o: &MatchOutcome| -> Vec<(bool, Option<f64>)> {
+            o.results.iter().map(|r| (r.hit, r.hit_ms)).collect()
+        };
+        assert_eq!(shape(&once), shape(&twice));
+        assert_eq!(shape(&once), shape(&three));
+    }
+
+    #[test]
+    fn an_absurd_speed_header_keeps_the_window_finite_and_the_hand_out_bounded() {
+        // A forged speed and a forged hit count: the window stays finite
+        // and positive, and the hand-out is bounded by the notes it can
+        // cover, never by the header's count.
+        for speed in [f32::INFINITY, 1.0e9, -3.0, 0.0, f32::NAN] {
+            let mut r = run(OLDER, i32::MAX, vec![frame_at(1010.0, 0.0, 0.0, true)]);
+            r.speed = speed;
+            let window = hit_window_ms(&r);
+            assert!(window.is_finite() && window > 0.0, "speed {speed}");
+            let notes = [note_at(1000, 1.0, 1.0), note_at(1005, 1.0, 1.0)];
+            let outcome = judge(&r, &notes);
+            assert!(outcome.derived_hits() <= notes.len() as u32, "speed {speed}");
+        }
     }
 }

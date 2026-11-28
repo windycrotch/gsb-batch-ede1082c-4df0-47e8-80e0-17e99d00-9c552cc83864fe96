@@ -5,6 +5,22 @@ endorsed by Rhythia or Capo Games.
 
 ## v0.9.1 (2026-11-24)
 
+- **An older run's hits beyond its flags settle in one pass.** A replay
+  recorded before mid-May 2026 marks one frame for all the notes hit in a
+  moment, so its header names more hits than it has flags; the extra hits
+  are read off the cursor. That hand-out used to run only after the
+  cursor-guided reattribution had finished, so a note the cursor moved a
+  flag onto could still be short while a note it moved a flag off was
+  counted twice — the same file gave two different sets of verdicts
+  depending on the order the passes happened to run. Now reattribution and
+  the hand-out settle together: the hand-out only fills notes
+  reattribution left unhit, never a note the cursor was not on, and never
+  past the header's hit count. When the header can be met the run verifies;
+  when the flags genuinely cannot account for it the difference is
+  reported, not passed. Newer one-frame-per-hit replays are unaffected. A
+  local sample suite pins the cases (cap, cursor not covering,
+  hand-out after reattribution, repeated attribution stable, absurd speed
+  header).
 - **Notes have the size they have in the game.** With an imported skin
   (a `.rhs` or the game's config) rhythr drew every note about a tenth too
   small: a note scale of 0.93 came out 0.84 of a cell wide, in the game it
