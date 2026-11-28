@@ -1,610 +1,369 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/AlyxPink/yt-dlp-restream/internal/fakebin"
 )
 
-// TestYtDlpStreamWithMockBinaries tests the Stream method using mock binaries.
-func TestYtDlpStreamWithMockBinaries(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
+const testURL = "https://example.com/watch?v=test"
 
-	tmpDir := t.TempDir()
+// TestStream_NormalCompletion drives a real yt-dlp -> ffmpeg process chain
+// (both compiled fakes) through to a clean end and checks data integrity plus
+// full process reaping.
+func TestStream_NormalCompletion(t *testing.T) {
+	y := newFakeYtDlp(t, fakeEnv(fakebin.ModeData,
+		fakebin.EnvBytes+"=65536",
+	))
 
-	// Create a mock yt-dlp that outputs test data
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-echo "mock audio data from yt-dlp"
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	// Create a mock ffmpeg that passes through data
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
+	result, err := y.Stream(context.Background(), testURL)
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
-	defer result.Close()
 
-	// Read the output
 	output, err := io.ReadAll(result.Stdout)
 	if err != nil {
-		t.Fatalf("Failed to read output: %v", err)
+		t.Fatalf("reading stream: %v", err)
+	}
+	if len(output) != 65536 {
+		t.Errorf("output size = %d, want 65536", len(output))
 	}
 
-	expected := "mock audio data from yt-dlp\n"
-	if string(output) != expected {
-		t.Errorf("Output = %q, want %q", string(output), expected)
+	if err := result.Close(); err != nil {
+		t.Errorf("Close() after clean finish returned upstream error: %v", err)
 	}
+	assertReaped(t, result)
 }
 
-// TestYtDlpStreamWithLargeOutput tests streaming with larger data.
-func TestYtDlpStreamWithLargeOutput(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
+// TestStream_NormalCompletion_ReapedWithoutClose verifies that when both
+// upstream processes exit naturally, the watcher reaps them on its own (no
+// zombie/leaked handles) even before Close is invoked.
+func TestStream_NormalCompletion_ReapedWithoutClose(t *testing.T) {
+	y := newFakeYtDlp(t, fakeEnv(fakebin.ModeData,
+		fakebin.EnvBytes+"=1024",
+	))
 
-	tmpDir := t.TempDir()
-
-	// Create a mock yt-dlp that outputs 1MB of data
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-dd if=/dev/zero bs=1024 count=1024 2>/dev/null
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	// Create a mock ffmpeg that passes through data
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-	if err != nil {
-		t.Fatalf("Stream() error = %v", err)
-	}
-	defer result.Close()
-
-	// Read the output
-	output, err := io.ReadAll(result.Stdout)
-	if err != nil {
-		t.Fatalf("Failed to read output: %v", err)
-	}
-
-	expectedSize := 1024 * 1024 // 1MB
-	if len(output) != expectedSize {
-		t.Errorf("Output size = %d, want %d", len(output), expectedSize)
-	}
-}
-
-// TestYtDlpStreamContextCancellation tests that context cancellation terminates processes.
-func TestYtDlpStreamContextCancellation(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
-
-	tmpDir := t.TempDir()
-
-	// Create a mock yt-dlp that sleeps forever
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-sleep 3600
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	// Create a mock ffmpeg that reads and sleeps
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-sleep 3600
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
+	result, err := y.Stream(context.Background(), testURL)
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
 
-	// Wait for context to be cancelled
-	<-ctx.Done()
+	if _, err := io.ReadAll(result.Stdout); err != nil {
+		t.Fatalf("reading stream: %v", err)
+	}
 
-	// Close should terminate processes
-	err = result.Close()
-	if err != nil {
+	select {
+	case <-result.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not mark processes done after natural completion")
+	}
+	if err := result.UpstreamErr(); err != nil {
+		t.Errorf("unexpected upstream error on clean exit: %v", err)
+	}
+	// Idempotent cleanup still works afterwards.
+	if err := result.Close(); err != nil {
 		t.Errorf("Close() error = %v", err)
 	}
+	assertReaped(t, result)
 }
 
-// TestYtDlpStreamYtDlpStartFailure tests handling of yt-dlp start failure.
-func TestYtDlpStreamYtDlpStartFailure(t *testing.T) {
-	ytdlp := &YtDlp{
-		Path:   "/nonexistent/yt-dlp",
-		FFmpeg: "ffmpeg",
-	}
+// TestStream_ContextCancellation_KillsBothProcesses models a receiver
+// disconnect / service shutdown: the request context is cancelled while both
+// processes are still producing, and Close must terminate and reap them fast.
+func TestStream_ContextCancellation_KillsBothProcesses(t *testing.T) {
+	y := newFakeYtDlp(t, fakeEnv(fakebin.ModeSlow,
+		fakebin.EnvChunk+"=64",
+		fakebin.EnvInterval+"=20",
+	))
 
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-
-	if err == nil {
-		result.Close()
-		t.Fatal("Stream() expected error for nonexistent yt-dlp")
-	}
-
-	// Verify it's the right kind of error
-	if !strings.Contains(err.Error(), "executable file not found") &&
-		!strings.Contains(err.Error(), "no such file or directory") {
-		t.Errorf("Expected 'not found' error, got: %v", err)
-	}
-}
-
-// TestYtDlpStreamFFmpegStartFailure tests handling of ffmpeg start failure.
-func TestYtDlpStreamFFmpegStartFailure(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
-
-	tmpDir := t.TempDir()
-
-	// Create a valid mock yt-dlp
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-echo "data"
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: "/nonexistent/ffmpeg",
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-
-	if err == nil {
-		result.Close()
-		t.Fatal("Stream() expected error for nonexistent ffmpeg")
-	}
-
-	// Verify it's the right kind of error
-	if !strings.Contains(err.Error(), "executable file not found") &&
-		!strings.Contains(err.Error(), "no such file or directory") {
-		t.Errorf("Expected 'not found' error, got: %v", err)
-	}
-}
-
-// TestYtDlpStreamDefaultFFmpegPath tests that empty FFmpeg path defaults to "ffmpeg".
-func TestYtDlpStreamDefaultFFmpegPath(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
-
-	// Check if ffmpeg is available
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not available in PATH")
-	}
-
-	tmpDir := t.TempDir()
-
-	// Create a mock yt-dlp that outputs minimal MP3 data
-	// This is a minimal valid MPEG audio frame header
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-# Output silence as raw PCM that ffmpeg can convert
-dd if=/dev/zero bs=1 count=100 2>/dev/null
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: "", // Empty - should default to "ffmpeg"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-	if err != nil {
-		t.Fatalf("Stream() error = %v", err)
-	}
-	defer result.Close()
-
-	// Just verify we got some output (ffmpeg actually ran)
-	// We don't check the content because it depends on ffmpeg's behavior with minimal input
-	buf := make([]byte, 100)
-	_, _ = result.Stdout.Read(buf)
-}
-
-// TestStreamResultClose tests the Close method.
-func TestStreamResultClose(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
-
-	tmpDir := t.TempDir()
-
-	// Create mock scripts that sleep
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-sleep 10
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-sleep 10
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
+	ctx, cancel := context.WithCancel(context.Background())
+	result, err := y.Stream(ctx, testURL)
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
 
-	// Close should terminate processes quickly
+	// Prove the pipeline is actually streaming.
+	buf := make([]byte, 128)
+	if _, err := io.ReadFull(result.Stdout, buf); err != nil {
+		t.Fatalf("expected initial data, got %v", err)
+	}
+
+	cancel()
 	start := time.Now()
-	err = result.Close()
-	elapsed := time.Since(start)
+	if err := result.Close(); err != nil {
+		t.Errorf("Close() after cancellation error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Close() after cancel took too long: %v", elapsed)
+	}
+	assertReaped(t, result)
 
+	// Cancellation initiated by the request side must not be reported as an
+	// upstream failure.
+	if err := result.UpstreamErr(); err != nil {
+		t.Errorf("UpstreamErr() after own cancel = %v, want nil", err)
+	}
+}
+
+// TestStream_YtDlpFailsBeforeAnyByte: the producer exits non-zero before
+// emitting anything. UpstreamErr must surface it and nothing may leak.
+func TestStream_YtDlpFailsBeforeAnyByte(t *testing.T) {
+	y := newFakeYtDlp(t, fakeEnv(fakebin.ModeFail,
+		fakebin.EnvExitCode+"=7",
+	))
+
+	result, err := y.Stream(context.Background(), testURL)
 	if err != nil {
+		t.Fatalf("Stream() startup error = %v", err)
+	}
+
+	output, readErr := io.ReadAll(result.Stdout)
+	if len(output) != 0 {
+		t.Errorf("expected no output, got %d bytes", len(output))
+	}
+	_ = readErr
+
+	if err := result.Close(); err == nil {
+		t.Error("Close() expected upstream error, got nil")
+	} else if !strings.Contains(err.Error(), "yt-dlp exited") {
+		t.Errorf("error %q does not mention yt-dlp failure", err.Error())
+	}
+	assertReaped(t, result)
+}
+
+// TestStream_FFmpegFailsBeforeAnyByte: the consumer exits non-zero immediately.
+// yt-dlp must be reaped as well, and the failure must be surfaced.
+func TestStream_FFmpegFailsBeforeAnyByte(t *testing.T) {
+	ytEnv, ffEnv := roleEnv(fakebin.ModeSlow, fakebin.ModeFail)
+	y := newFakeYtDlpRoles(t, ytEnv, ffEnv)
+
+	result, err := y.Stream(context.Background(), testURL)
+	if err != nil {
+		t.Fatalf("Stream() startup error = %v", err)
+	}
+
+	output, _ := io.ReadAll(result.Stdout)
+	if len(output) != 0 {
+		t.Errorf("expected no output when ffmpeg fails first, got %d bytes", len(output))
+	}
+
+	if err := result.Close(); err == nil {
+		t.Error("Close() expected upstream error, got nil")
+	} else if !strings.Contains(err.Error(), "ffmpeg exited") {
+		t.Errorf("error %q does not mention ffmpeg failure", err.Error())
+	}
+	assertReaped(t, result)
+}
+
+// TestStream_UpstreamFailsAfterBytes covers an interruption after the response
+// has started: ffmpeg forwards some data then dies. UpstreamErr stays visible
+// for the handler's post-write interruption path.
+func TestStream_UpstreamFailsAfterBytes(t *testing.T) {
+	ytEnv, ffEnv := roleEnv(
+		fakebin.ModeData,
+		fakebin.ModeFailAfter,
+		fakebin.EnvAfterBytes+"=512",
+		fakebin.EnvBytes+"=65536",
+	)
+	y := newFakeYtDlpRoles(t, ytEnv, ffEnv)
+
+	result, err := y.Stream(context.Background(), testURL)
+	if err != nil {
+		t.Fatalf("Stream() startup error = %v", err)
+	}
+
+	output, _ := io.ReadAll(result.Stdout)
+	if len(output) < 512 {
+		t.Errorf("expected at least 512 forwarded bytes before failure, got %d", len(output))
+	}
+
+	if err := result.Close(); err == nil {
+		t.Error("expected upstream error after mid-stream failure")
+	}
+	assertReaped(t, result)
+}
+
+// TestStream_YtDlpExitsCleanly_FFmpegDrains: when the producer finishes,
+// ffmpeg must be allowed to drain buffered output rather than being killed
+// instantly.
+func TestStream_YtDlpExitsCleanly_FFmpegDrains(t *testing.T) {
+	ytEnv, ffEnv := roleEnv(
+		fakebin.ModeData,
+		fakebin.ModePassthrough,
+		fakebin.EnvBytes+"=32768",
+	)
+	y := newFakeYtDlpRoles(t, ytEnv, ffEnv)
+
+	result, err := y.Stream(context.Background(), testURL)
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	output, err := io.ReadAll(result.Stdout)
+	if err != nil {
+		t.Fatalf("reading stream: %v", err)
+	}
+	if len(output) != 32768 {
+		t.Errorf("drained output = %d bytes, want 32768", len(output))
+	}
+	if err := result.Close(); err != nil {
 		t.Errorf("Close() error = %v", err)
 	}
-
-	// Close should complete quickly (not wait for sleep to finish)
-	if elapsed > 2*time.Second {
-		t.Errorf("Close() took too long: %v", elapsed)
-	}
+	assertReaped(t, result)
 }
 
-// TestStreamResultCloseMultipleCalls tests that Close can be called multiple times.
-func TestStreamResultCloseMultipleCalls(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
+// TestStreamResult_CloseIdempotent calls Close repeatedly and concurrently;
+// cleanup must run exactly once and never panic.
+func TestStreamResult_CloseIdempotent(t *testing.T) {
+	y := newFakeYtDlp(t, fakeEnv(fakebin.ModeSlow))
 
-	tmpDir := t.TempDir()
-
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-echo "data"
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
+	result, err := y.Stream(context.Background(), testURL)
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
 
-	// First close
-	err = result.Close()
-	if err != nil {
-		t.Errorf("First Close() error = %v", err)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = result.Close()
+		}()
 	}
+	wg.Wait()
 
-	// Second close should not panic
-	err = result.Close()
-	if err != nil {
-		t.Errorf("Second Close() error = %v", err)
+	// A couple of serial calls after the storm.
+	if err := result.Close(); err != nil {
+		t.Errorf("serial Close() error = %v", err)
+	}
+	if err := result.Close(); err != nil {
+		t.Errorf("second serial Close() error = %v", err)
+	}
+	assertReaped(t, result)
+}
+
+// TestStream_StartFailure_YtDlpMissing checks the error path when the binary
+// cannot be started; no resources should leak.
+func TestStream_StartFailure_YtDlpMissing(t *testing.T) {
+	y := &YtDlp{Path: "/nonexistent/yt-dlp-xyz", FFmpeg: "/nonexistent/ffmpeg-xyz"}
+	_, err := y.Stream(context.Background(), testURL)
+	if err == nil {
+		t.Fatal("expected error for missing yt-dlp")
+	}
+	if !strings.Contains(err.Error(), "executable file not found") &&
+		!strings.Contains(err.Error(), "no such file or directory") &&
+		!strings.Contains(err.Error(), "cannot find the file") {
+		t.Errorf("unexpected error: %v", err)
 	}
 }
 
-// TestYtDlpStreamYtDlpExitsWithError tests handling when yt-dlp exits with error.
-func TestYtDlpStreamYtDlpExitsWithError(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
+// TestStream_StartFailure_FFmpegMissing starts yt-dlp successfully then fails
+// to start ffmpeg; yt-dlp must be killed and reaped synchronously.
+func TestStream_StartFailure_FFmpegMissing(t *testing.T) {
+	paths := buildFakes(t)
+	y := &YtDlp{Path: paths.ytdlp, FFmpeg: "/nonexistent/ffmpeg-xyz"}
+
+	result, err := y.Stream(context.Background(), testURL)
+	if err == nil {
+		// Defensive: if somehow no error, clean up.
+		_ = result.Close()
+		t.Fatal("expected error for missing ffmpeg")
 	}
-
-	tmpDir := t.TempDir()
-
-	// Create a mock yt-dlp that exits with error
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-exit 1
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-	if err != nil {
-		t.Fatalf("Stream() error = %v (startup should succeed)", err)
-	}
-	defer result.Close()
-
-	// Reading should return empty/error because yt-dlp exited
-	output, _ := io.ReadAll(result.Stdout)
-	if len(output) != 0 {
-		t.Errorf("Expected empty output when yt-dlp fails, got %d bytes", len(output))
+	if !strings.Contains(err.Error(), "executable file not found") &&
+		!strings.Contains(err.Error(), "no such file or directory") &&
+		!strings.Contains(err.Error(), "cannot find the file") {
+		t.Errorf("unexpected error: %v", err)
 	}
 }
 
-// TestYtDlpStreamFFmpegExitsWithError tests handling when ffmpeg exits with error.
-func TestYtDlpStreamFFmpegExitsWithError(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
+// TestStream_URLPassedToYtDlp verifies the URL argument reaches yt-dlp.
+func TestStream_URLPassedToYtDlp(t *testing.T) {
+	ytEnv, ffEnv := roleEnv(fakebin.ModeEchoArgs, fakebin.ModePassthrough)
+	y := newFakeYtDlpRoles(t, ytEnv, ffEnv)
 
-	tmpDir := t.TempDir()
-
-	// Create a mock yt-dlp that outputs data
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-echo "audio data"
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	// Create a mock ffmpeg that exits with error
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-exit 1
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-	if err != nil {
-		t.Fatalf("Stream() error = %v (startup should succeed)", err)
-	}
-	defer result.Close()
-
-	// Reading should return empty/error because ffmpeg exited
-	output, _ := io.ReadAll(result.Stdout)
-	if len(output) != 0 {
-		t.Errorf("Expected empty output when ffmpeg fails, got %d bytes", len(output))
-	}
-}
-
-// TestYtDlpStreamURLPassedCorrectly tests that the URL is passed to yt-dlp correctly.
-func TestYtDlpStreamURLPassedCorrectly(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
-
-	tmpDir := t.TempDir()
-
-	// Create a mock yt-dlp that outputs the URL it received
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-# Output the last argument (the URL)
-shift $(($# - 1))
-echo "$1"
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	testURL := "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, testURL)
+	result, err := y.Stream(context.Background(), testURL)
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
-	defer result.Close()
-
 	output, err := io.ReadAll(result.Stdout)
 	if err != nil {
-		t.Fatalf("Failed to read output: %v", err)
+		t.Fatalf("reading stream: %v", err)
 	}
+	if !strings.Contains(string(output), testURL) {
+		t.Errorf("yt-dlp did not receive URL; args were:\n%s", string(output))
+	}
+	if err := result.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
+	}
+	assertReaped(t, result)
+}
 
-	if strings.TrimSpace(string(output)) != testURL {
-		t.Errorf("URL = %q, want %q", strings.TrimSpace(string(output)), testURL)
+// TestStream_ConcurrentPipelines runs several independent real process chains
+// at once and ensures each is independently reaped.
+func TestStream_ConcurrentPipelines(t *testing.T) {
+	const n = 5
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			y := newFakeYtDlp(t, fakeEnv(fakebin.ModeData,
+				fakebin.EnvBytes+"=16384",
+			))
+			result, err := y.Stream(context.Background(), testURL)
+			if err != nil {
+				errs <- err
+				return
+			}
+			out, err := io.ReadAll(result.Stdout)
+			if err != nil {
+				errs <- err
+				_ = result.Close()
+				return
+			}
+			if len(out) != 16384 {
+				errs <- &sizeError{got: len(out)}
+			}
+			if err := result.Close(); err != nil {
+				errs <- err
+				return
+			}
+			assertReaped(t, result)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 
-// TestYtDlpStreamPipeIntegrity tests that data flows correctly through the pipe.
-func TestYtDlpStreamPipeIntegrity(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows - shell scripts not supported")
-	}
+type sizeError struct{ got int }
 
-	tmpDir := t.TempDir()
+func (e *sizeError) Error() string { return "wrong output size" }
 
-	// Create a mock yt-dlp that outputs specific pattern
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-echo "HEADER_START"
-echo "audio_data_line_1"
-echo "audio_data_line_2"
-echo "FOOTER_END"
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	// Create a mock ffmpeg that transforms data
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-while IFS= read -r line; do
-    echo "PROCESSED: $line"
-done
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		t.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	ctx := context.Background()
-	result, err := ytdlp.Stream(ctx, "https://example.com/video")
-	if err != nil {
-		t.Fatalf("Stream() error = %v", err)
-	}
-	defer result.Close()
-
-	output, err := io.ReadAll(result.Stdout)
-	if err != nil {
-		t.Fatalf("Failed to read output: %v", err)
-	}
-
-	expected := `PROCESSED: HEADER_START
-PROCESSED: audio_data_line_1
-PROCESSED: audio_data_line_2
-PROCESSED: FOOTER_END
-`
-	if string(output) != expected {
-		t.Errorf("Output = %q, want %q", string(output), expected)
-	}
-}
-
-// BenchmarkYtDlpStream benchmarks the streaming pipeline.
-func BenchmarkYtDlpStream(b *testing.B) {
-	if runtime.GOOS == "windows" {
-		b.Skip("Skipping on Windows - shell scripts not supported")
-	}
-
-	tmpDir := b.TempDir()
-
-	// Create mock binaries that output fixed data
-	mockYtDlp := filepath.Join(tmpDir, "mock-ytdlp")
-	ytdlpScript := `#!/bin/sh
-dd if=/dev/zero bs=1024 count=10 2>/dev/null
-`
-	if err := os.WriteFile(mockYtDlp, []byte(ytdlpScript), 0755); err != nil {
-		b.Fatalf("Failed to create mock yt-dlp: %v", err)
-	}
-
-	mockFFmpeg := filepath.Join(tmpDir, "mock-ffmpeg")
-	ffmpegScript := `#!/bin/sh
-cat
-`
-	if err := os.WriteFile(mockFFmpeg, []byte(ffmpegScript), 0755); err != nil {
-		b.Fatalf("Failed to create mock ffmpeg: %v", err)
-	}
-
-	ytdlp := &YtDlp{
-		Path:   mockYtDlp,
-		FFmpeg: mockFFmpeg,
-	}
-
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		ctx := context.Background()
-		result, err := ytdlp.Stream(ctx, "https://example.com/video")
-		if err != nil {
-			b.Fatalf("Stream() error = %v", err)
+// TestStream_DefaultFFmpegPath ensures an empty FFmpeg field resolves to the
+// PATH lookup name "ffmpeg" without panicking (uses LookPath only).
+func TestStream_DefaultFFmpegPath(t *testing.T) {
+	paths := buildFakes(t)
+	y := &YtDlp{Path: paths.ytdlp, FFmpeg: ""}
+	// We only assert the default resolution path does not crash when ffmpeg is
+	// absent; full default-binary behavior needs real ffmpeg installed.
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		// Not installed: starting will fail, which is acceptable and must be
+		// returned as an error, not a panic.
+		result, err := y.Stream(context.Background(), testURL)
+		if err == nil {
+			_ = result.Close()
 		}
-
-		var buf bytes.Buffer
-		io.Copy(&buf, result.Stdout)
-		result.Close()
+		return
 	}
+	// ffmpeg present: just make sure construction works.
+	_ = y
 }

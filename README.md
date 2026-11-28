@@ -25,6 +25,30 @@ The server extracts the audio using yt-dlp, converts it to MP3 via ffmpeg, and s
 - Chunked transfer for long content (6h+ streams tested)
 - Minimal resource usage - pipes directly, no disk storage
 - Single binary with yt-dlp and ffmpeg as runtime dependencies
+- Strict process lifecycle: each request's yt-dlp and ffmpeg processes are
+  terminated and reaped on normal completion, client disconnect, upstream
+  failure, or service shutdown — cleanup runs exactly once and never leaks
+- Bounded graceful shutdown: in-flight streams are cancelled and their child
+  processes reaped within a fixed timeout, so shutdown never hangs
+- Explicit failure status when an upstream process dies before any audio byte;
+  mid-stream interruptions are logged with the number of bytes delivered
+
+## Request and process lifecycle
+
+Every `/stream` request owns the two processes it spawns (`yt-dlp` → `ffmpeg`).
+A single idempotent cleanup path is bound to the request and triggers on any of:
+
+- the response body finishing normally,
+- the receiver disconnecting (pause / network loss), which cancels the request
+  context,
+- either upstream process exiting first (the peer is reaped immediately),
+- the service receiving a shutdown signal.
+
+If an upstream process exits non-zero **before** any response byte is written,
+the client receives `502 Bad Gateway` instead of a successful empty stream.
+Once bytes have been committed, the HTTP status can no longer change, so a later
+failure is treated as an interruption and logged together with the delivered
+byte count.
 
 ## Installation
 
@@ -96,6 +120,7 @@ curl http://localhost:8080/health
 |------|---------------------|---------|-------------|
 | `-port` | `PORT` | `8080` | Server port |
 | `-ytdlp` | `YTDLP_PATH` | `yt-dlp` | Path to yt-dlp binary |
+| `-ffmpeg` | `FFMPEG_PATH` | `ffmpeg` | Path to ffmpeg binary |
 
 ## API Endpoints
 
@@ -154,10 +179,18 @@ docker compose down
 
 ### Running Tests
 
+The lifecycle tests drive the **real** process chain using small, self-contained
+fake `yt-dlp` / `ffmpeg` binaries (compiled from `internal/fakebin`), so they run
+on Linux, macOS and Windows without the real tools, shell scripts, or network
+access. They cover normal playback, mid-stream client disconnect, upstream
+failure before/after the first byte, concurrent streams, and shutdown
+interleaved with in-flight requests.
+
 ```bash
 # Build and test
 go build ./...
 go vet ./...
+go test -race ./...
 
 # Manual test
 ./yt-dlp-restream &

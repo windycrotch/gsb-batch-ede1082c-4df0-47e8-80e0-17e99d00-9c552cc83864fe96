@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -11,12 +12,18 @@ import (
 	"time"
 )
 
+// shutdownTimeout bounds how long graceful shutdown waits for in-flight
+// requests (and their child processes) to wind down. It must be finite so the
+// service can never hang forever on a stuck stream.
+const shutdownTimeout = 10 * time.Second
+
 func main() {
 	port := flag.String("port", getEnv("PORT", "8080"), "Server port")
 	ytdlpPath := flag.String("ytdlp", getEnv("YTDLP_PATH", "yt-dlp"), "Path to yt-dlp binary")
+	ffmpegPath := flag.String("ffmpeg", getEnv("FFMPEG_PATH", ""), "Path to ffmpeg binary (default: ffmpeg from PATH)")
 	flag.Parse()
 
-	ytdlp := &YtDlp{Path: *ytdlpPath}
+	ytdlp := &YtDlp{Path: *ytdlpPath, FFmpeg: *ffmpegPath}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
@@ -29,28 +36,62 @@ func main() {
 		WriteTimeout: 0, // No timeout for streaming responses
 	}
 
-	// Graceful shutdown
-	done := make(chan os.Signal, 1)
-	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
+	if err := run(server, shutdownTimeout); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}
 
+// run starts the server and blocks until SIGINT/SIGTERM. On signal it cancels
+// the root context (which cancels every in-flight request and, through it, the
+// yt-dlp/ffmpeg processes they own) and then performs a bounded graceful
+// shutdown. The function always returns within roughly shutdownTimeout plus
+// the time needed to reap already-killed processes.
+func run(server *http.Server, shutdownTimeout time.Duration) error {
+	// Root context: cancelled on signal. Every request derives from it via
+	// BaseContext, so cancelling here unblocks all active streams.
+	rootCtx, stopRoot := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopRoot()
+
+	server.BaseContext = func(net.Listener) context.Context { return rootCtx }
+
+	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("Starting server on :%s", *port)
+		log.Printf("Starting server on %s", server.Addr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server error: %v", err)
+			serveErr <- err
+			return
 		}
+		serveErr <- nil
 	}()
 
-	<-done
+	select {
+	case err := <-serveErr:
+		// Server stopped on its own (e.g. port bind failure).
+		stopRoot()
+		return err
+	case <-rootCtx.Done():
+		// Shutdown signal received.
+	}
+
 	log.Println("Shutting down...")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Cancel in-flight request contexts first so their handlers stop reading
+	// and the bound child processes get killed and reaped.
+	stopRoot()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Shutdown error: %v", err)
+	// Wait at most shutdownTimeout for active handlers to finish cleaning up.
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Graceful shutdown timed out or failed: %v; forcing close", err)
+		if closeErr := server.Close(); closeErr != nil {
+			log.Printf("Force close error: %v", closeErr)
+		}
 	}
 
 	log.Println("Server stopped")
+	return nil
 }
 
 func getEnv(key, fallback string) string {
@@ -62,5 +103,5 @@ func getEnv(key, fallback string) string {
 
 func HealthHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("ok"))
+	_, _ = w.Write([]byte("ok"))
 }

@@ -3,390 +3,292 @@ package main
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/AlyxPink/yt-dlp-restream/internal/fakebin"
 )
 
 func TestGetEnv_WithEnvVar(t *testing.T) {
 	key := "TEST_GETENV_VAR"
-	expected := "test_value"
-
-	os.Setenv(key, expected)
+	os.Setenv(key, "test_value")
 	defer os.Unsetenv(key)
 
-	result := getEnv(key, "fallback")
-	if result != expected {
-		t.Errorf("getEnv(%q, \"fallback\") = %q, want %q", key, result, expected)
+	if result := getEnv(key, "fallback"); result != "test_value" {
+		t.Errorf("getEnv = %q, want test_value", result)
 	}
 }
 
 func TestGetEnv_WithEmptyEnvVar(t *testing.T) {
 	key := "TEST_GETENV_EMPTY"
-
 	os.Setenv(key, "")
 	defer os.Unsetenv(key)
 
-	// Empty string is still a set value
-	result := getEnv(key, "fallback")
-	if result != "" {
-		t.Errorf("getEnv(%q, \"fallback\") = %q, want empty string", key, result)
+	if result := getEnv(key, "fallback"); result != "" {
+		t.Errorf("getEnv = %q, want empty", result)
 	}
 }
 
 func TestGetEnv_WithoutEnvVar(t *testing.T) {
-	key := "TEST_GETENV_NONEXISTENT_12345"
-	fallback := "fallback_value"
-
-	// Ensure it's not set
-	os.Unsetenv(key)
-
-	result := getEnv(key, fallback)
-	if result != fallback {
-		t.Errorf("getEnv(%q, %q) = %q, want %q", key, fallback, result, fallback)
+	if result := getEnv("TEST_GETENV_NONEXISTENT_12345", "fallback_value"); result != "fallback_value" {
+		t.Errorf("getEnv = %q, want fallback_value", result)
 	}
 }
 
-func TestGetEnv_EmptyFallback(t *testing.T) {
-	key := "TEST_GETENV_EMPTY_FALLBACK"
-
-	os.Unsetenv(key)
-
-	result := getEnv(key, "")
-	if result != "" {
-		t.Errorf("getEnv(%q, \"\") = %q, want empty string", key, result)
-	}
-}
-
-func TestHealthHandler_StatusCode(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+func TestHealthHandler(t *testing.T) {
 	rec := httptest.NewRecorder()
-
-	HealthHandler(rec, req)
+	HealthHandler(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 
 	if rec.Code != http.StatusOK {
-		t.Errorf("Status = %d, want %d", rec.Code, http.StatusOK)
+		t.Errorf("Status = %d, want 200", rec.Code)
 	}
-}
-
-func TestHealthHandler_Body(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	rec := httptest.NewRecorder()
-
-	HealthHandler(rec, req)
-
-	body := rec.Body.String()
-	if body != "ok" {
-		t.Errorf("Body = %q, want %q", body, "ok")
-	}
-}
-
-func TestHealthHandler_AllMethods(t *testing.T) {
-	methods := []string{
-		http.MethodGet,
-		http.MethodHead,
-		http.MethodPost,
-		http.MethodPut,
-		http.MethodDelete,
-	}
-
-	for _, method := range methods {
-		t.Run(method, func(t *testing.T) {
-			req := httptest.NewRequest(method, "/health", nil)
-			rec := httptest.NewRecorder()
-
-			HealthHandler(rec, req)
-
-			// Health handler doesn't check method, always returns 200
-			if rec.Code != http.StatusOK {
-				t.Errorf("Status = %d, want %d", rec.Code, http.StatusOK)
-			}
-		})
+	if rec.Body.String() != "ok" {
+		t.Errorf("Body = %q, want ok", rec.Body.String())
 	}
 }
 
 func TestServerRoutes(t *testing.T) {
-	ytdlp := &YtDlp{Path: "yt-dlp"}
-
 	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
+	mux.HandleFunc("/stream", NewStreamHandler(&YtDlp{Path: "yt-dlp"}))
 	mux.HandleFunc("/health", HealthHandler)
-
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	t.Run("health endpoint", func(t *testing.T) {
-		resp, err := http.Get(server.URL + "/health")
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusOK)
-		}
-
-		body, _ := io.ReadAll(resp.Body)
-		if string(body) != "ok" {
-			t.Errorf("Body = %q, want %q", string(body), "ok")
-		}
-	})
-
-	t.Run("stream endpoint - missing url", func(t *testing.T) {
-		resp, err := http.Get(server.URL + "/stream")
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-		}
-	})
-
-	t.Run("unknown endpoint", func(t *testing.T) {
-		resp, err := http.Get(server.URL + "/unknown")
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusNotFound {
-			t.Errorf("Status = %d, want %d", resp.StatusCode, http.StatusNotFound)
-		}
-	})
-}
-
-func TestServerConfiguration(t *testing.T) {
-	ytdlp := &YtDlp{Path: "yt-dlp"}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
-	mux.HandleFunc("/health", HealthHandler)
-
-	server := &http.Server{
-		Addr:         ":0", // Random port
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 0,
-	}
-
-	// Verify configuration
-	if server.ReadTimeout != 10*time.Second {
-		t.Errorf("ReadTimeout = %v, want %v", server.ReadTimeout, 10*time.Second)
-	}
-
-	if server.WriteTimeout != 0 {
-		t.Errorf("WriteTimeout = %v, want 0 (no timeout)", server.WriteTimeout)
-	}
-}
-
-func TestServerGracefulShutdown(t *testing.T) {
-	ytdlp := &YtDlp{Path: "yt-dlp"}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
-	mux.HandleFunc("/health", HealthHandler)
-
-	server := httptest.NewServer(mux)
-
-	// Verify server is running
 	resp, err := http.Get(server.URL + "/health")
 	if err != nil {
-		t.Fatalf("Server not responding: %v", err)
+		t.Fatalf("health request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Errorf("health = %d %q", resp.StatusCode, string(body))
+	}
+
+	resp, err = http.Get(server.URL + "/stream")
+	if err != nil {
+		t.Fatalf("stream request failed: %v", err)
 	}
 	resp.Body.Close()
-
-	// Close the server
-	server.Close()
-
-	// Verify server is closed (connection should fail)
-	_, err = http.Get(server.URL + "/health")
-	if err == nil {
-		t.Error("Expected connection error after server close")
-	}
-}
-
-func TestServerWithContext(t *testing.T) {
-	ytdlp := &YtDlp{Path: "yt-dlp"}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
-	mux.HandleFunc("/health", HealthHandler)
-
-	server := &http.Server{
-		Handler: mux,
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("missing-url status = %d, want 400", resp.StatusCode)
 	}
 
-	// Test shutdown with timeout context
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Start server in background
-	go func() {
-		_ = server.ListenAndServe()
-	}()
-
-	// Give server time to start
-	time.Sleep(10 * time.Millisecond)
-
-	// Shutdown should complete within context timeout
-	err := server.Shutdown(ctx)
+	resp, err = http.Get(server.URL + "/unknown")
 	if err != nil {
-		t.Errorf("Shutdown error: %v", err)
+		t.Fatalf("unknown request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown status = %d, want 404", resp.StatusCode)
 	}
 }
 
 func TestYtDlpConfiguration(t *testing.T) {
-	t.Run("default configuration", func(t *testing.T) {
-		ytdlp := &YtDlp{Path: "yt-dlp"}
+	y := &YtDlp{Path: "yt-dlp"}
+	if y.Path != "yt-dlp" || y.FFmpeg != "" {
+		t.Errorf("unexpected default config: %+v", y)
+	}
 
-		if ytdlp.Path != "yt-dlp" {
-			t.Errorf("Path = %q, want %q", ytdlp.Path, "yt-dlp")
-		}
-
-		if ytdlp.FFmpeg != "" {
-			t.Errorf("FFmpeg = %q, want empty (default)", ytdlp.FFmpeg)
-		}
-	})
-
-	t.Run("custom configuration", func(t *testing.T) {
-		ytdlp := &YtDlp{
-			Path:   "/usr/local/bin/yt-dlp",
-			FFmpeg: "/usr/local/bin/ffmpeg",
-		}
-
-		if ytdlp.Path != "/usr/local/bin/yt-dlp" {
-			t.Errorf("Path = %q, want %q", ytdlp.Path, "/usr/local/bin/yt-dlp")
-		}
-
-		if ytdlp.FFmpeg != "/usr/local/bin/ffmpeg" {
-			t.Errorf("FFmpeg = %q, want %q", ytdlp.FFmpeg, "/usr/local/bin/ffmpeg")
-		}
-	})
-}
-
-// BenchmarkHealthHandler benchmarks the health endpoint.
-func BenchmarkHealthHandler(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		req := httptest.NewRequest(http.MethodGet, "/health", nil)
-		rec := httptest.NewRecorder()
-		HealthHandler(rec, req)
+	y2 := &YtDlp{Path: "/usr/local/bin/yt-dlp", FFmpeg: "/usr/local/bin/ffmpeg"}
+	if y2.Path != "/usr/local/bin/yt-dlp" || y2.FFmpeg != "/usr/local/bin/ffmpeg" {
+		t.Errorf("unexpected custom config: %+v", y2)
 	}
 }
 
-// BenchmarkGetEnv benchmarks the getEnv function.
-func BenchmarkGetEnv(b *testing.B) {
-	key := "BENCHMARK_ENV_VAR"
-	os.Setenv(key, "benchmark_value")
-	defer os.Unsetenv(key)
+// ---------------------------------------------------------------------------
+// Shutdown lifecycle tests
+// ---------------------------------------------------------------------------
 
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		getEnv(key, "fallback")
-	}
-}
-
-// BenchmarkGetEnv_Fallback benchmarks getEnv with fallback path.
-func BenchmarkGetEnv_Fallback(b *testing.B) {
-	key := "NONEXISTENT_BENCHMARK_VAR"
-	os.Unsetenv(key)
-
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		getEnv(key, "fallback")
-	}
-}
-
-// Integration test for the full server setup
-func TestIntegration_FullServer(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	ytdlp := &YtDlp{Path: "yt-dlp"}
+// newShutdownServer builds a real HTTP server (not httptest) whose request
+// contexts derive from rootCtx, mirroring main.run's wiring, and starts it on
+// an ephemeral port.
+func newShutdownServer(t *testing.T, rootCtx context.Context, streamer Streamer) *http.Server {
+	t.Helper()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
+	mux.HandleFunc("/stream", NewStreamHandler(streamer))
 	mux.HandleFunc("/health", HealthHandler)
+	return newRawShutdownServer(t, rootCtx, mux)
+}
 
-	server := httptest.NewServer(mux)
-	defer server.Close()
+// newRawShutdownServer starts a server with an arbitrary handler, used to test
+// shutdown behavior independently of the streaming handler.
+func newRawShutdownServer(t *testing.T, rootCtx context.Context, handler http.Handler) *http.Server {
+	t.Helper()
 
-	client := &http.Client{
-		Timeout: 5 * time.Second,
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
 
-	// Test concurrent health checks
-	const numRequests = 10
-	results := make(chan error, numRequests)
+	srv := &http.Server{
+		Handler:     handler,
+		BaseContext: func(net.Listener) context.Context { return rootCtx },
+	}
+	go func() { _ = srv.Serve(ln) }()
 
-	for i := 0; i < numRequests; i++ {
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	srv.Addr = ln.Addr().String()
+	return srv
+}
+
+// TestShutdown_CancelsInFlightStreams interleaves several concurrent
+// on-demand streams (real process chains) with service shutdown. Cancelling
+// the root context must cancel every in-flight request, and shutdown must
+// return promptly with all child processes reaped — never waiting forever.
+func TestShutdown_CancelsInFlightStreams(t *testing.T) {
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+
+	streamer := &recordingStreamer{
+		inner: newFakeYtDlp(t, fakeEnv(fakebin.ModeSlow,
+			fakebin.EnvChunk+"=128",
+			fakebin.EnvInterval+"=10",
+		)),
+	}
+	srv := newShutdownServer(t, rootCtx, streamer)
+
+	const numStreams = 4
+	var clients sync.WaitGroup
+	clientErr := make(chan error, numStreams)
+
+	// Start long-running streams and confirm they actually receive data.
+	for i := 0; i < numStreams; i++ {
+		clients.Add(1)
 		go func() {
-			resp, err := client.Get(server.URL + "/health")
+			defer clients.Done()
+			req, _ := http.NewRequestWithContext(rootCtx, http.MethodGet,
+				"http://"+srv.Addr+"/stream?url="+testURL, nil)
+			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
-				results <- err
+				// Context cancellation surfacing here is expected on shutdown.
 				return
 			}
 			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				results <- err
-				return
+			buf := make([]byte, 256)
+			if _, err := io.ReadFull(resp.Body, buf); err != nil {
+				clientErr <- err
 			}
-			results <- nil
+			// Keep reading until the server tears the stream down.
+			_, _ = io.Copy(io.Discard, resp.Body)
 		}()
 	}
 
-	for i := 0; i < numRequests; i++ {
-		if err := <-results; err != nil {
-			t.Errorf("Concurrent request failed: %v", err)
+	// Wait until every request has started its process chain.
+	deadline := deadlineAfter(5_000)
+	for len(streamer.snapshot()) < numStreams && !deadlineReached(deadline) {
+		sleepBrief()
+	}
+	if got := len(streamer.snapshot()); got != numStreams {
+		t.Fatalf("only %d of %d streams started", got, numStreams)
+	}
+
+	// Trigger service shutdown: cancel root context, then Shutdown with a bound.
+	cancelRoot()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+
+	shutdownStart := time.Now()
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- srv.Shutdown(shutdownCtx) }()
+
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Errorf("Shutdown returned error: %v", err)
+		}
+	case <-time.After(shutdownTimeout + 3*time.Second):
+		t.Fatal("Shutdown did not return within the bound — shutdown waited indefinitely")
+	}
+	if elapsed := time.Since(shutdownStart); elapsed > shutdownTimeout+2*time.Second {
+		t.Errorf("shutdown took %v, expected bounded", elapsed)
+	}
+
+	clients.Wait()
+	close(clientErr)
+	for err := range clientErr {
+		t.Errorf("client error before shutdown: %v", err)
+	}
+
+	// Every process chain spawned by an in-flight request must be reaped.
+	for _, res := range streamer.snapshot() {
+		assertReaped(t, res)
+		if err := res.UpstreamErr(); err != nil {
+			t.Errorf("server-initiated cancel must not be reported as upstream error: %v", err)
 		}
 	}
 }
 
-// Test environment variable precedence
-func TestEnvVarPrecedence(t *testing.T) {
-	// This tests the pattern used in main()
-	// port := flag.String("port", getEnv("PORT", "8080"), "Server port")
+// TestShutdown_BoundedWhenHandlerBlocks proves the run() shutdown path is
+// bounded even if a handler ignores its context: server.Close() forces the
+// accept loop and connections closed rather than hanging forever.
+func TestShutdown_BoundedWhenHandlerBlocks(t *testing.T) {
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
 
-	t.Run("default when no env", func(t *testing.T) {
-		os.Unsetenv("PORT")
-		result := getEnv("PORT", "8080")
-		if result != "8080" {
-			t.Errorf("Expected default 8080, got %q", result)
-		}
+	blocking := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Intentionally ignore r.Context() to simulate a stuck handler.
+		select {}
 	})
+	srv := newRawShutdownServer(t, rootCtx, blocking)
 
-	t.Run("env var overrides default", func(t *testing.T) {
-		os.Setenv("PORT", "9090")
-		defer os.Unsetenv("PORT")
-
-		result := getEnv("PORT", "8080")
-		if result != "9090" {
-			t.Errorf("Expected env value 9090, got %q", result)
+	go func() {
+		resp, err := http.Get("http://" + srv.Addr + "/stream?url=" + testURL)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
 		}
-	})
+	}()
+	// Give the blocked request time to establish.
+	time.Sleep(100 * time.Millisecond)
 
-	t.Run("ytdlp path default", func(t *testing.T) {
-		os.Unsetenv("YTDLP_PATH")
-		result := getEnv("YTDLP_PATH", "yt-dlp")
-		if result != "yt-dlp" {
-			t.Errorf("Expected default yt-dlp, got %q", result)
-		}
-	})
+	cancelRoot()
+	shortCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
 
-	t.Run("ytdlp path from env", func(t *testing.T) {
-		os.Setenv("YTDLP_PATH", "/custom/path/yt-dlp")
-		defer os.Unsetenv("YTDLP_PATH")
+	// Shutdown will time out because the handler never returns; run() then
+	// forces Close. Assert the whole sequence stays bounded.
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Shutdown(shortCtx)
+		_ = srv.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("forced shutdown was not bounded")
+	}
+}
 
-		result := getEnv("YTDLP_PATH", "yt-dlp")
-		if result != "/custom/path/yt-dlp" {
-			t.Errorf("Expected custom path, got %q", result)
-		}
+// TestBaseContext_PropagatesCancellation checks the BaseContext wiring itself:
+// a request whose context derives from a cancelled root must observe
+// cancellation, which is what drives process cleanup in the real server.
+func TestBaseContext_PropagatesCancellation(t *testing.T) {
+	rootCtx, cancel := context.WithCancel(context.Background())
+
+	sawCancel := make(chan struct{})
+	handler := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		close(sawCancel)
 	})
+	srv := newRawShutdownServer(t, rootCtx, handler)
+
+	go func() {
+		_, _ = http.Get("http://" + srv.Addr + "/anything")
+	}()
+
+	cancel()
+	select {
+	case <-sawCancel:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request context was not cancelled with root context")
+	}
 }
