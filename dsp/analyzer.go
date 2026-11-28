@@ -31,10 +31,11 @@ type Analyzer interface {
 
 // analyzer is an audio spectrum in a buffer
 type analyzer struct {
-	cfg      AnalyzerConfig // the analyzer config
-	bins     []bin          // bins for processing
-	binCount int            // number of bins we look at
-	fftSize  int            // number of fft bins
+	cfg         AnalyzerConfig // the analyzer config
+	bins        []bin          // bins for processing
+	binCount    int            // number of bins we look at
+	fftSize     int            // number of fft bins
+	distributed bool           // whether bins were built for binCount
 }
 
 // Bin is a helper struct for spectrum
@@ -120,16 +121,35 @@ func (az *analyzer) BinCount() int {
 }
 
 func (az *analyzer) ProcessBin(idx int, src []complex128) float64 {
+	if idx < 0 || idx >= len(az.bins) || idx >= az.binCount {
+		// Nothing sensible to read for a bin we never distributed.
+		return 0.0
+	}
+
 	bin := az.bins[idx]
 
 	fftFloor, fftCeil := bin.floorFFT, bin.ceilFFT
+
+	// Clamp the bounds against both the analyzer's FFT size and the actual
+	// source slice. A ceil left over from a previous (larger) division used to
+	// slice past the end of src and panic.
+	if fftCeil > len(src) {
+		fftCeil = len(src)
+	}
 	if fftCeil > az.fftSize {
 		fftCeil = az.fftSize
 	}
+	if fftFloor < 0 {
+		fftFloor = 0
+	}
+	if fftFloor > az.fftSize {
+		fftFloor = az.fftSize
+	}
 
-	// if fftFloor >= fftCeil {
-	// 	fftFloor = fftCeil - 1
-	// }
+	if fftFloor >= fftCeil {
+		// Degenerate (or stale) range: never slice backwards or panic.
+		return 0.0
+	}
 
 	src = src[fftFloor:fftCeil]
 	mag := 0.0
@@ -175,14 +195,26 @@ func (az *analyzer) Recalculate(binCount int) int {
 		az.fftSize = az.cfg.SampleSize/2 + 1
 	}
 
-	switch {
-	case binCount >= az.fftSize:
+	if binCount < 0 {
+		binCount = 0
+	}
+
+	// A bin needs at least one fft bin to read, so cap just below fftSize.
+	if binCount >= az.fftSize {
 		binCount = az.fftSize - 1
-	case binCount == az.binCount:
+	}
+
+	if binCount == az.binCount && az.distributed {
 		return binCount
 	}
 
 	az.binCount = binCount
+
+	// Wipe every bin that is about to be (re)used before distributing, so no
+	// floor/ceil from the previous division survives into the new one.
+	for idx := range az.bins {
+		az.bins[idx] = bin{}
+	}
 
 	// clean the binCount
 	for idx := range az.bins[:binCount] {
@@ -191,6 +223,7 @@ func (az *analyzer) Recalculate(binCount int) int {
 	}
 
 	az.distribute(binCount)
+	az.distributed = true
 
 	bassCut := az.freqToIdx(frequencies[2], math.Floor)
 	fBassCut := float64(bassCut)
@@ -212,10 +245,20 @@ func (az *analyzer) Recalculate(binCount int) int {
 	return binCount
 }
 
-// This is some hot garbage.
-// It essentially is a lot of work to just increment from 0 for each next bin.
-// Working on replacing this with a real distribution.
+// distribute builds the floor/ceil FFT indices for the first bins bins.
+//
+// The next division point is only used as an upper bound for the last bin; it
+// is deliberately not stored in az.bins so that nothing past the last real bin
+// is ever written.
 func (az *analyzer) distribute(bins int) {
+	if bins <= 0 {
+		return
+	}
+
+	if bins > len(az.bins) {
+		bins = len(az.bins)
+	}
+
 	lo := frequencies[1]
 	hi := math.Min(az.cfg.SampleRate/2, frequencies[4])
 
@@ -226,23 +269,49 @@ func (az *analyzer) distribute(bins int) {
 
 	cCoef := 100.0 / float64(bins+1)
 
-	for idx := range az.bins[:bins+1] {
+	// floorIdx returns the FFT index of the idx-th division point.
+	floorIdx := func(idx int) int {
+		frequency := math.Pow(10.0, float64(idx)*cF+loLog)
+		return az.freqToIdx(frequency, math.Floor)
+	}
 
-		frequency := ((float64(idx) * cF) + loLog)
-		frequency = math.Pow(10.0, frequency)
-		fftIdx := az.freqToIdx(frequency, math.Floor)
+	const invalidFloor = -1
+	prevFloor := invalidFloor
+
+	for idx := 0; idx < bins; idx++ {
+		fftIdx := floorIdx(idx)
+
+		if prevFloor != invalidFloor && prevFloor >= fftIdx {
+			fftIdx = prevFloor + 1
+			if fftIdx > az.fftSize-1 {
+				// Running out of spectrum: keep the last valid index so a
+				// floorFFT can never point past the FFT output.
+				fftIdx = az.fftSize - 1
+			}
+		}
+
 		az.bins[idx].floorFFT = fftIdx
 		az.bins[idx].eqVal = math.Log2(float64(fftIdx)+14) * cCoef
 		// az.bins[idx].eqVal = 1.0
 
 		if idx > 0 {
-			if az.bins[idx-1].floorFFT >= az.bins[idx].floorFFT {
-				az.bins[idx].floorFFT = az.bins[idx-1].floorFFT + 1
-			}
-
-			az.bins[idx-1].ceilFFT = az.bins[idx].floorFFT
+			az.bins[idx-1].ceilFFT = fftIdx
 		}
+
+		prevFloor = fftIdx
 	}
+
+	// The topmost bin extends to the next (virtual) division point, capped at
+	// the end of the spectrum.
+	top := floorIdx(bins)
+	if top <= prevFloor {
+		top = prevFloor + 1
+	}
+	if top > az.fftSize {
+		top = az.fftSize
+	}
+
+	az.bins[bins-1].ceilFFT = top
 }
 
 type mathFunc func(float64) float64

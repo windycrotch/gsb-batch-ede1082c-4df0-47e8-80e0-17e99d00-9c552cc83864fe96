@@ -2,6 +2,7 @@ package dsp
 
 import (
 	"math"
+	"sync/atomic"
 
 	"github.com/noriah/catnip/util"
 )
@@ -40,8 +41,8 @@ type Smoother interface {
 type smoother struct {
 	values       [][]float64 // old values used for smoothing
 	averages     [][]*util.MovingWindow
-	smoothFactor float64 // smothing factor
-	smoothMethod SmoothingMethod
+	smoothFactor float64      // smothing factor
+	method       atomic.Int32 // SmoothingMethod, read from multiple goroutines
 }
 
 func NewSmoother(cfg SmootherConfig) Smoother {
@@ -49,12 +50,20 @@ func NewSmoother(cfg SmootherConfig) Smoother {
 		cfg.SmoothingFactor = math.SmallestNonzeroFloat64
 	}
 
+	// Normalize the method up front. The threaded processor calls SmoothBin
+	// from several goroutines; having switchSmoothing rewrite the method on
+	// the first call would be a data race on shared state.
+	if cfg.SmoothingMethod <= SmoothMin || cfg.SmoothingMethod >= SmoothMax {
+		cfg.SmoothingMethod = SmoothDefault
+	}
+
 	sm := &smoother{
 		values:       make([][]float64, cfg.ChannelCount),
 		averages:     make([][]*util.MovingWindow, cfg.ChannelCount),
 		smoothFactor: cfg.SmoothingFactor,
-		smoothMethod: cfg.SmoothingMethod,
 	}
+
+	sm.method.Store(int32(cfg.SmoothingMethod))
 
 	// calculate the window size if its not set
 	size := cfg.AverageSize
@@ -101,26 +110,27 @@ func (sm *smoother) SmoothBin(ch, idx int, value float64) float64 {
 }
 
 func (sm *smoother) GetMethod() SmoothingMethod {
-	return sm.smoothMethod
+	return SmoothingMethod(sm.method.Load())
 }
 
 func (sm *smoother) SetMethod(method SmoothingMethod) {
 	switch {
 	case method <= SmoothMin:
-		sm.smoothMethod = SmoothMax - 1
+		method = SmoothMax - 1
 	case method >= SmoothMax:
-		sm.smoothMethod = SmoothMin + 1
-	default:
-		sm.smoothMethod = method
+		method = SmoothMin + 1
 	}
+
+	sm.method.Store(int32(method))
 }
 
 func (sm *smoother) switchSmoothing(ch, idx int, value, peak float64) float64 {
-	switch sm.smoothMethod {
+	switch SmoothingMethod(sm.method.Load()) {
 	default:
 	case SmoothMin, SmoothMax:
-		sm.smoothMethod = SmoothDefault
-		return sm.switchSmoothing(ch, idx, value, peak)
+		// NewSmoother normalizes these, but SetMethod may race with rendering,
+		// so do not rewrite shared state here.
+		return sm.switchDefault(ch, idx, value, peak)
 	case SmoothSimple:
 		return sm.smoothBinSimple(ch, idx, value)
 	case SmoothAverage:
@@ -138,6 +148,13 @@ func (sm *smoother) switchSmoothing(ch, idx int, value, peak float64) float64 {
 	}
 
 	return 0.0
+}
+
+// switchDefault implements SmoothDefault without mutating the configured
+// method, so concurrent callers are safe.
+func (sm *smoother) switchDefault(ch, idx int, value, peak float64) float64 {
+	v := sm.smoothBinAverage(ch, idx, value)
+	return sm.smoothBinSimple(ch, idx, v)
 }
 
 func (sm *smoother) smoothBinSimple(ch, idx int, value float64) float64 {

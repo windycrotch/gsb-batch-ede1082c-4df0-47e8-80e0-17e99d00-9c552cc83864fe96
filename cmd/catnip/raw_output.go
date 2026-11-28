@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 
 	"github.com/noriah/catnip/dsp"
 	"github.com/noriah/catnip/processor"
@@ -25,6 +27,10 @@ type RawOutput struct {
 	invertDraw   bool
 	mirrorOutput bool
 	window       *util.MovingWindow
+
+	// writeMu serializes Write calls and guards the per-frame state below, so
+	// two writers can never interleave their output on stdout.
+	writeMu sync.Mutex
 }
 
 var _ processor.Output = &RawOutput{}
@@ -73,11 +79,42 @@ func (d *RawOutput) Stop() error {
 	return nil
 }
 
-// Draw takes data and draws.
+// Write takes data and draws one complete line per frame.
+//
+// The whole frame is formatted into a single buffer and emitted with one
+// write, so an interrupt that lands while a frame is being printed can only
+// happen before the line or after it — never in the middle of it.
 func (d *RawOutput) Write(buffers [][]float64, channels int) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	// Init is expected first, but a nil window should never take the process
+	// down or silently drop a frame; fall back to a tiny scaling window.
+	if d.window == nil {
+		d.window = util.NewMovingWindow(1)
+	}
+
+	// Never trust the caller's channel count over what we actually hold.
+	if channels > len(buffers) {
+		channels = len(buffers)
+	}
+	if channels < 0 {
+		channels = 0
+	}
+
+	bins := d.Bins(channels)
+
+	// The analyzer may not have produced the requested number of bins (for
+	// example when the output was reconfigured). Never read past what each
+	// channel actually holds; clamp once so every channel prints the same
+	// number of values.
+	for i := 0; i < channels; i++ {
+		if len(buffers[i]) < bins {
+			bins = len(buffers[i])
+		}
+	}
 
 	peak := 0.0
-	bins := d.Bins(channels)
 
 	for i := 0; i < channels; i++ {
 		for _, val := range buffers[i][:bins] {
@@ -109,25 +146,29 @@ func (d *RawOutput) Write(buffers [][]float64, channels int) error {
 
 	scale = 100.0 / scale
 
-	for xSet, chBins := range buffers {
+	var line strings.Builder
+	line.Grow(channels*bins*8 + 1)
 
-		for xBar := 0; xBar < d.binCount; xBar++ {
+	for xSet := 0; xSet < channels; xSet++ {
+		chBins := buffers[xSet]
+
+		for xBar := 0; xBar < bins; xBar++ {
 
 			xBin := xBar
 
 			if d.mirrorOutput {
-				xBin = (xBar * (1 - xSet)) + (((d.binCount - 1) - xBar) * xSet)
+				xBin = (xBar * (1 - xSet)) + (((bins - 1) - xBar) * xSet)
 			}
 
 			if d.invertDraw {
-				xBin = d.binCount - 1 - xBin
+				xBin = bins - 1 - xBin
 			}
 
-			fmt.Printf("%6.3f ", chBins[xBin]*scale)
+			fmt.Fprintf(&line, "%6.3f ", chBins[xBin]*scale)
 		}
 	}
 
-	fmt.Println()
+	fmt.Println(line.String())
 
 	return nil
 }

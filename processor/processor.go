@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/noriah/catnip/dsp"
@@ -50,7 +51,23 @@ type processor struct {
 	plans []*fft.Plan
 
 	mu        *sync.Mutex
+	ctx       context.Context
 	ctxCancel context.CancelFunc
+	done      chan struct{}
+
+	// started guards the fields above that Start and Stop both touch, so that
+	// repeated (possibly concurrent) calls behave.
+	stateMu sync.Mutex
+	started bool
+
+	// processMu keeps at most one frame in flight when Process is called from
+	// more than one goroutine (the frame loop plus a direct caller).
+	processMu sync.Mutex
+
+	// stopped is latched by Stop. Once set, Process refuses to begin a new
+	// frame and the run loop exits, which is what guarantees that no frame is
+	// produced after a stop.
+	stopped atomic.Bool
 
 	anlz  dsp.Analyzer
 	out   Output
@@ -67,6 +84,7 @@ func New(cfg Config) *processor {
 		barBufs:      make([][]float64, cfg.ChannelCount),
 		inputBufs:    cfg.Buffers,
 		plans:        make([]*fft.Plan, cfg.ChannelCount),
+		mu:           &sync.Mutex{},
 		anlz:         cfg.Analyzer,
 		out:          cfg.Output,
 		smth:         cfg.Smoother,
@@ -85,18 +103,70 @@ func New(cfg Config) *processor {
 
 func (vis *processor) Start(ctx context.Context, kickChan chan bool, mu *sync.Mutex) context.Context {
 	newCtx, cancel := context.WithCancel(ctx)
+
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+
+	vis.stateMu.Lock()
+	if vis.started {
+		// Start is only meaningful once; a second call must not spawn a second
+		// processing goroutine.
+		vis.stateMu.Unlock()
+		cancel()
+		return newCtx
+	}
+
 	vis.ctxCancel = cancel
+	vis.ctx = newCtx
 	vis.mu = mu
-	go vis.run(newCtx, kickChan)
+
+	if vis.stopped.Load() {
+		// Stop was called before Start; there is nothing left to run.
+		done := make(chan struct{})
+		close(done)
+		vis.done = done
+		vis.started = true
+		vis.stateMu.Unlock()
+
+		return newCtx
+	}
+
+	done := make(chan struct{})
+	vis.done = done
+	vis.started = true
+	vis.stateMu.Unlock()
+
+	go vis.run(newCtx, kickChan, done)
 
 	return newCtx
 }
 
+// Stop halts the processor. It is safe to call more than once and from any
+// goroutine. Stop blocks until the processing goroutine has finished, so once
+// it returns no further frames can be written to the output.
 func (vis *processor) Stop() {
-	vis.ctxCancel()
+	vis.stopped.Store(true)
+
+	vis.stateMu.Lock()
+	cancel := vis.ctxCancel
+	done := vis.done
+	started := vis.started
+	vis.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	// Only wait for a goroutine that was actually started.
+	if started && done != nil {
+		<-done
+	}
 }
 
-func (vis *processor) run(ctx context.Context, kickChan chan bool) {
+func (vis *processor) run(ctx context.Context, kickChan chan bool, done chan struct{}) {
+	defer close(done)
+
 	if vis.processRate <= 0 {
 		// if we do not have a framerate set, allow at most 1 second per sampling
 		vis.processRate = 1
@@ -107,7 +177,15 @@ func (vis *processor) run(ctx context.Context, kickChan chan bool) {
 	defer ticker.Stop()
 
 	for {
+		// Never begin a new frame once the context is canceled or the processor
+		// has been stopped. Without this check a cancellation that races with
+		// the ticker leaks one extra frame to the output.
+		if ctx.Err() != nil || vis.stopped.Load() {
+			return
+		}
+
 		vis.Process()
+
 		select {
 		case <-ctx.Done():
 			return
@@ -121,6 +199,18 @@ func (vis *processor) run(ctx context.Context, kickChan chan bool) {
 
 // Process runs processing on sample sets and calls Write on the output once per sample set.
 func (vis *processor) Process() {
+	// A stopped processor must not start a new frame.
+	if vis.stopped.Load() {
+		return
+	}
+
+	vis.processMu.Lock()
+	defer vis.processMu.Unlock()
+
+	if vis.stopped.Load() {
+		return
+	}
+
 	vis.mu.Lock()
 	for idx := range vis.barBufs {
 		if vis.wndwr != nil {
@@ -131,13 +221,36 @@ func (vis *processor) Process() {
 	vis.mu.Unlock()
 
 	if n := vis.out.Bins(vis.channelCount); n != vis.bars {
-		vis.bars = vis.anlz.Recalculate(n)
+		bars := vis.anlz.Recalculate(n)
+
+		// Values past the new bin count are leftovers from the previous
+		// division. Clear them so that nothing from the old frame can be
+		// mistaken for a value of this one.
+		if bars != vis.bars {
+			clearFrom := bars
+			if clearFrom < 0 {
+				clearFrom = 0
+			}
+
+			for _, buf := range vis.barBufs {
+				for bIdx := clearFrom; bIdx < len(buf); bIdx++ {
+					buf[bIdx] = 0
+				}
+			}
+		}
+
+		vis.bars = bars
 	}
 
 	for idx, fftBuf := range vis.fftBufs {
 		buf := vis.barBufs[idx]
 
-		for bIdx := range buf[:vis.bars] {
+		end := vis.bars
+		if end > len(buf) {
+			end = len(buf)
+		}
+
+		for bIdx := 0; bIdx < end; bIdx++ {
 			buf[bIdx] = vis.anlz.ProcessBin(bIdx, fftBuf)
 		}
 	}
@@ -146,5 +259,26 @@ func (vis *processor) Process() {
 		vis.smth.SmoothBuffers(vis.barBufs)
 	}
 
+	// A stop that arrived before this frame began must not write anything. A
+	// frame that was already under way when the stop arrived is still written
+	// whole (never a partial line) but is the last one: the run loop and any
+	// later Process call return without starting another.
+	if vis.stopped.Load() || vis.contextCanceled() {
+		return
+	}
+
+	// The output decides how many values it wants from each buffer; the
+	// processor guarantees every slot past the computed bin count is zero (see
+	// the Recalculate branch above), so nothing stale can be read.
 	vis.out.Write(vis.barBufs, vis.channelCount)
+}
+
+// contextCanceled reports whether the context Start was given has been
+// canceled, i.e. the caller asked us to stop.
+func (vis *processor) contextCanceled() bool {
+	vis.stateMu.Lock()
+	ctx := vis.ctx
+	vis.stateMu.Unlock()
+
+	return ctx != nil && ctx.Err() != nil
 }

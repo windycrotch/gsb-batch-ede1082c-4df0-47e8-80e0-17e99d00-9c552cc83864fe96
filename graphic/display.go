@@ -2,7 +2,9 @@ package graphic
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/noriah/catnip/dsp"
 	"github.com/noriah/catnip/processor"
@@ -105,6 +107,19 @@ type Display struct {
 	styleBuffer []termbox.Attribute
 	ctx         context.Context
 	cancel      context.CancelFunc
+
+	// initMu guards initialization/teardown of the termbox state, and initOnce
+	// / closeOnce make those steps happen at most once.
+	initMu    sync.Mutex
+	initOnce  sync.Once
+	closeOnce sync.Once
+	inited    bool
+	// drawMu keeps Write (from the processor goroutine) from touching termbox
+	// while Close is restoring the terminal.
+	drawMu sync.Mutex
+	// inputDone is closed when the input goroutine has returned. Stop waits on
+	// it so Close never runs while PollEvent is still touching the terminal.
+	inputDone chan struct{}
 }
 
 var _ processor.Output = &Display{}
@@ -116,6 +131,16 @@ func NewDisplay() *Display {
 // Init initializes the display.
 // Should be called before any other display method.
 func (d *Display) Init(sampleRate float64, sampleSize int) error {
+	var initErr error
+
+	d.initOnce.Do(func() {
+		initErr = d.initDisplay(sampleRate, sampleSize)
+	})
+
+	return initErr
+}
+
+func (d *Display) initDisplay(sampleRate float64, sampleSize int) error {
 	// make a large buffer as this could be as big as the screen width/height.
 
 	windowSize := ((int(ScalingWindow * sampleRate)) / sampleSize) * 2
@@ -140,12 +165,32 @@ func (d *Display) Init(sampleRate float64, sampleSize int) error {
 
 	d.termWidth, d.termHeight = termbox.Size()
 
+	d.initMu.Lock()
+	d.inited = true
+	d.initMu.Unlock()
+
 	return nil
 }
 
 // Close will stop display and clean up the terminal.
 func (d *Display) Close() error {
-	termbox.Close()
+	d.closeOnce.Do(func() {
+		d.initMu.Lock()
+		inited := d.inited
+		d.inited = false
+		d.initMu.Unlock()
+
+		if !inited {
+			return
+		}
+
+		// Make sure no frame is mid-draw while termbox tears down.
+		d.drawMu.Lock()
+		defer d.drawMu.Unlock()
+
+		termbox.Close()
+	})
+
 	return nil
 }
 
@@ -153,15 +198,44 @@ func (d *Display) Close() error {
 func (d *Display) Start(ctx context.Context) context.Context {
 	d.ctx, d.cancel = context.WithCancel(ctx)
 
-	go d.inputProcessor()
+	done := make(chan struct{})
+	d.inputDone = done
+
+	go func() {
+		defer close(done)
+		d.inputProcessor()
+	}()
 
 	return d.ctx
 }
 
 // Stop display not work.
 func (d *Display) Stop() error {
-	if atomic.CompareAndSwapUint32(&d.running, 1, 0) {
-		termbox.Interrupt()
+	if d.cancel != nil {
+		d.cancel()
+	}
+
+	done := d.inputDone
+	if done == nil {
+		return nil
+	}
+
+	select {
+	case <-done:
+		// Input goroutine already went away on its own.
+		return nil
+	default:
+	}
+
+	// Wake PollEvent so the input goroutine notices the canceled context.
+	// Interrupt blocks until a PollEvent call consumes it, and that call may
+	// already have returned; run it aside and only wait (bounded) for the input
+	// goroutine itself so Stop can never hang the process on shutdown.
+	go termbox.Interrupt()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
 	}
 
 	return nil
@@ -169,6 +243,14 @@ func (d *Display) Stop() error {
 
 // Draw takes data and draws.
 func (d *Display) Write(buffers [][]float64, channels int) error {
+	// Serialize with Close; a frame in flight is allowed to finish, but nothing
+	// may paint once the terminal has been restored.
+	d.drawMu.Lock()
+	defer d.drawMu.Unlock()
+
+	if d.window == nil || len(buffers) == 0 {
+		return nil
+	}
 
 	peak := 0.0
 	bins := d.binsInternal(channels, bufferLength(buffers))
@@ -323,6 +405,9 @@ func (d *Display) binsInternal(chCount, bufLen int) int {
 	if bins >= bufLen {
 		bins = bufLen - 1
 	}
+	if bins < 0 {
+		bins = 0
+	}
 	return bins
 }
 
@@ -335,6 +420,14 @@ func (d *Display) inputProcessor() {
 	defer atomic.StoreUint32(&d.running, 0)
 
 	for {
+		// PollEvent blocks; if we were interrupted before we got here, this
+		// check keeps us from re-entering it forever.
+		select {
+		case <-d.ctx.Done():
+			return
+		default:
+		}
+
 		ev := termbox.PollEvent()
 
 		switch ev.Type {
@@ -453,6 +546,16 @@ func (d *Display) updateStyleBuffer() {
 }
 
 func (d *Display) fillStyleBuffer(left, center, right int) {
+	// The style buffer is sized for a typical terminal; make sure it can hold
+	// whatever this layout actually needs (a very tall terminal, a big base, or
+	// an odd resize can all exceed the initial size).
+	need := left + center + right
+	if need > len(d.styleBuffer) {
+		grown := make([]termbox.Attribute, need)
+		copy(grown, d.styleBuffer)
+		d.styleBuffer = grown
+	}
+
 	i := 0
 	for stop := left; i < stop; i++ {
 		d.styleBuffer[i] = d.styles.Foreground

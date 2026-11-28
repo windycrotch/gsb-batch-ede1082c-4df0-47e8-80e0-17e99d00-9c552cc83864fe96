@@ -56,6 +56,7 @@ func Run(cfg *Config, ctx context.Context) error {
 	}
 
 	if sessConfig.Device, err = input.GetDevice(backend, cfg.Device); err != nil {
+		backend.Close()
 		return err
 	}
 
@@ -66,18 +67,19 @@ func Run(cfg *Config, ctx context.Context) error {
 		return errors.Wrap(err, "failed to start the input backend")
 	}
 
-	if cfg.SetupFunc != nil {
-		if err := cfg.SetupFunc(); err != nil {
-			return err
-		}
-	}
-
+	// Everything below can fail, so each resource is registered for cleanup the
+	// moment it exists. Defer order is LIFO: the cleanup hook is registered
+	// first (so it runs last), and the processor stop is registered before the
+	// input session runs, so the processor goroutine is always gone before the
+	// terminal/output is torn down.
 	if cfg.CleanupFunc != nil {
+		// Registered before SetupFunc so a partially initialized output (e.g.
+		// termbox half up) is still torn down if SetupFunc fails partway.
 		defer cfg.CleanupFunc()
 	}
 
-	if cfg.StartFunc != nil {
-		if ctx, err = cfg.StartFunc(ctx); err != nil {
+	if cfg.SetupFunc != nil {
+		if err := cfg.SetupFunc(); err != nil {
 			return err
 		}
 	}
@@ -87,6 +89,12 @@ func Run(cfg *Config, ctx context.Context) error {
 
 	ctx = vis.Start(ctx, kickChan, mu)
 	defer vis.Stop()
+
+	if cfg.StartFunc != nil {
+		if ctx, err = cfg.StartFunc(ctx); err != nil {
+			return err
+		}
+	}
 
 	if err := audio.Start(ctx, inputBuffers, kickChan, mu); err != nil {
 		if !errors.Is(ctx.Err(), context.Canceled) {
