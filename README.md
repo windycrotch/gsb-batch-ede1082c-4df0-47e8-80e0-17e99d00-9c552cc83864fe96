@@ -41,3 +41,48 @@ the `armv7l/berrymse` executable.
 
 The webpage will show a live video stream with approximately 200ms of latency.
 The browser will buffer frames, providing a lookback window.
+
+## Local development and testing
+
+The camera (`/dev/video0`) is Linux-only, but the rest of the server runs
+anywhere. On non-Linux hosts a synthetic H.264 NAL source stands in for the
+camera, emitting an IDR keyframe roughly once a second and non-IDR slices in
+between. This lets the complete websocket server and page run on a laptop:
+
+    go build -o berrymse .
+    ./berrymse -l localhost:2020
+
+Then open <http://localhost:2020/>. The same `-l host:port` flag is used on
+the device and locally.
+
+The test suite is fully local and runs with the race detector enabled:
+
+    make test
+    # or: go test -race ./...
+
+It covers the streaming guarantees:
+
+- **Keyframe gate** — a new viewer receives no media fragment until an IDR
+  keyframe arrives; frames that depend on an unseen keyframe are never sent.
+- **Monotonic ordering** — within each session the MP4 fragment sequence
+  number (`mfhd`) and base media decode time (`tfdt`) strictly increase, with
+  no repeats or regressions.
+- **Fresh reconnects** — reconnecting starts a brand-new playback session:
+  the sequence restarts at 1, keyframe state is not inherited, and frames
+  from the old connection can never reach the new one.
+- **Safe disconnect** — disconnecting stops writes and releases the
+  connection exactly once; removing the same viewer repeatedly, or removing
+  an unknown viewer, never panics or double-closes.
+- **Viewer isolation** — concurrent registrations, disconnects and
+  reconnects keep each viewer's fragment timeline independent; a slow
+  viewer that falls behind is dropped without affecting anyone else.
+
+## Concurrency model
+
+All viewer state is owned by a single hub goroutine. Registrations,
+disconnects and incoming frames are funneled through one FIFO operation
+channel, so operations take effect in submission order and cannot interleave.
+Only the hub goroutine closes a viewer's fragment channel; the websocket
+layer merely requests unregistration and closes its own socket, which
+eliminates send-on-closed-channel and close-of-closed-channel races.
+
