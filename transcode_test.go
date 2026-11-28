@@ -27,6 +27,10 @@ func TestTranscode(t *testing.T) {
 			logf("(unknown %x) %s", ptr, line)
 		}
 	})
+	// The callback is process-global and logs through t. Restore the default
+	// before this test returns, otherwise later tests that touch FFmpeg would
+	// log into a completed *testing.T and panic.
+	defer goff.LogSetCallback(goff.LogLevel_DEBUG, nil)
 
 	must := func(err error) {
 		if err != nil {

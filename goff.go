@@ -28,6 +28,12 @@ package goff
 // int goff_writer_write_packet_trampoline(void *opaque, uint8_t *buf, int buf_size);
 // int64_t goff_writer_seek_trampoline(void *opaque, int64_t offset, int whence);
 //
+// // goff_bridge_handle / goff_bridge_id let us pass an integer bridge id as
+// // FFmpeg's opaque pointer without doing integer <-> unsafe.Pointer
+// // conversions in Go (which are rejected by checkptr under -race).
+// void *goff_bridge_handle(uintptr_t id);
+// uintptr_t goff_bridge_id(void *handle);
+//
 import "C"
 import (
 	"fmt"
@@ -1262,6 +1268,10 @@ func (ctx *FormatContext) OpenReader(r *Reader, format *InputFormat, options **D
 
 func (ctx *FormatContext) SetWriter(w *Writer) {
 	ctx.SetPB(w.ctx)
+	// Remember which memory-bridge writer feeds this context's AVIOContext so
+	// WriteTrailer can mark it complete. Keying by the AVIOContext pointer
+	// avoids reading Writer.ctx from another goroutine.
+	attachOutputWriter(w.ctx, w)
 }
 
 type SeekFlag int
@@ -1463,7 +1473,17 @@ func (ctx *FormatContext) WriteHeader(options **Dictionary) error {
 // Returns
 //     0 if OK, AVERROR_xxx on error
 func (ctx *FormatContext) WriteTrailer() error {
-	return CheckErr(C.av_write_trailer(ctx))
+	err := CheckErr(C.av_write_trailer(ctx))
+	// A successful trailer write is the point at which an in-memory output
+	// becomes a complete file. Record that on the attached Writer so Error()/
+	// Free() can distinguish a finished transcode from one abandoned midway
+	// (e.g. an early return before WriteTrailer).
+	if err == nil && ctx.pb != nil {
+		if w := lookupOutputWriter(ctx.pb); w != nil {
+			w.Commit()
+		}
+	}
+	return err
 }
 
 // Return the output format in the list of registered output formats which best matches the provided parameters, or return NULL if there is no match.
@@ -1690,43 +1710,113 @@ func IOOpen(url string, flags IOFlags) (*IOContext, error) {
 	return ctx, err
 }
 
+// Errors reported by the memory bridge itself (as opposed to errors bubbled
+// up from the underlying io.ReadSeeker / io.WriteSeeker).
+var (
+	// ErrIncompleteOutput is reported by a Writer that was explicitly aborted
+	// before the muxer finished, so callers can tell "the whole file" apart
+	// from "a half-written buffer".
+	ErrIncompleteOutput = errors.New("goff: output is incomplete")
+)
+
+// bridgeState is the shared, mutex-protected state of a Reader or Writer.
+//
+// It records the first I/O error reported by the underlying Go object and
+// whether the object has been released. Every callback serializes on mu, so
+// once an error is recorded (or the object is released) all further callbacks
+// short-circuit without touching the underlying object again.
+type bridgeState struct {
+	mu     sync.Mutex
+	err    error
+	closed bool
+}
+
+// recordError stores err as the first error seen. Later errors never replace
+// it, which keeps Error() stable and prevents a secondary failure from masking
+// the original one. The caller must hold mu.
+func (s *bridgeState) recordError(err error) {
+	if err == nil {
+		return
+	}
+	if s.err == nil {
+		s.err = err
+	}
+}
+
+func (s *bridgeState) getError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
 type Reader struct {
 	inner io.ReadSeeker
 	size  int64
 	ctx   *IOContext
-	id    int32
-	freed bool
-	err   error
+	id    uintptr
+	state bridgeState
+	once  sync.Once
 }
 
 type Writer struct {
 	inner io.WriteSeeker
 	ctx   *IOContext
-	id    int32
-	freed bool
-	err   error
+	id    uintptr
+	state bridgeState
+	once  sync.Once
+
+	// committed is set by Commit once the output is known to be whole.
+	// written counts bytes the underlying writer accepted.
+	committed bool
+	aborted   bool
+	written   int64
 }
 
-var bridgeSeed int32 = 1
+// bridgeSeed hands out process-unique ids. Ids are never reused, so a late
+// callback carrying a stale id can never resolve to an unrelated live object.
+var bridgeSeed uint64
+
 var readers sync.Map
 var writers sync.Map
 
-func reserveReaderId(obj *Reader) {
-	obj.id = atomic.AddInt32(&bridgeSeed, 1)
-	readers.Store(obj.id, obj)
+// outputWriters maps an output AVIOContext to its bridge Writer, so a
+// successful WriteTrailer can commit the right writer.
+var outputWriters sync.Map
+
+func nextBridgeID() uintptr {
+	return uintptr(atomic.AddUint64(&bridgeSeed, 1))
 }
 
-func reserveWriterId(obj *Writer) {
-	obj.id = atomic.AddInt32(&bridgeSeed, 1)
-	writers.Store(obj.id, obj)
+func attachOutputWriter(pb *IOContext, w *Writer) {
+	if pb == nil {
+		return
+	}
+	outputWriters.Store(pb, w)
 }
 
-func freeReaderId(id int32) {
-	readers.Delete(id)
+func detachOutputWriter(pb *IOContext, w *Writer) {
+	if pb == nil {
+		return
+	}
+	if p, ok := outputWriters.Load(pb); ok && p == w {
+		outputWriters.Delete(pb)
+	}
 }
 
-func freeWriterId(id int32) {
-	writers.Delete(id)
+// bridgeOpaque turns a bridge id into the opaque pointer handed to FFmpeg.
+// The conversion happens in C: doing it in Go would be rejected by checkptr
+// (which the race detector enables) and could let the GC misinterpret it.
+func bridgeOpaque(id uintptr) unsafe.Pointer {
+	return C.goff_bridge_handle(C.uintptr_t(id))
+}
+
+// cSlice aliases FFmpeg-owned memory as a byte slice without copying. The
+// slice is only valid for the duration of the current callback.
+func cSlice(buf unsafe.Pointer, size int) []byte {
+	if size <= 0 || buf == nil {
+		return nil
+	}
+	return (*[1 << 30]byte)(buf)[:size:size]
 }
 
 func finalizeReader(obj *Reader) {
@@ -1734,7 +1824,7 @@ func finalizeReader(obj *Reader) {
 }
 
 func finalizeWriter(obj *Writer) {
-	obj.Free()
+	obj.free()
 }
 
 func NewReader(inner io.ReadSeeker, size int64) *Reader {
@@ -1742,16 +1832,17 @@ func NewReader(inner io.ReadSeeker, size int64) *Reader {
 		inner: inner,
 		size:  size,
 	}
+	r.id = nextBridgeID()
+	readers.Store(r.id, r)
 	runtime.SetFinalizer(r, finalizeReader)
-	reserveReaderId(r)
 
 	bufferSize := 4 * 1024 // 4KB, see doc for `avio_alloc_context`
 	buffer := C.av_malloc(C.size_t(bufferSize))
 	r.ctx = C.avio_alloc_context(
-		(*C.uchar)(buffer),            // buffer
-		C.int(bufferSize),             // buffer_size
-		0,                             // write_flag
-		unsafe.Pointer(uintptr(r.id)), // opaque
+		(*C.uchar)(buffer), // buffer
+		C.int(bufferSize),  // buffer_size
+		0,                  // write_flag
+		bridgeOpaque(r.id), // opaque
 		CCallback(C.goff_reader_read_packet_trampoline), // read_packet
 		nil,                                      // write_packet
 		CCallback(C.goff_reader_seek_trampoline), // seek
@@ -1763,8 +1854,9 @@ func NewWriter(inner io.WriteSeeker) *Writer {
 	w := &Writer{
 		inner: inner,
 	}
+	w.id = nextBridgeID()
+	writers.Store(w.id, w)
 	runtime.SetFinalizer(w, finalizeWriter)
-	reserveWriterId(w)
 
 	bufferSize := 4 * 1024 // 4KB, see doc for `avio_alloc_context`
 	buffer := C.av_malloc(C.size_t(bufferSize))
@@ -1772,7 +1864,7 @@ func NewWriter(inner io.WriteSeeker) *Writer {
 		(*C.uchar)(buffer), // buffer
 		C.int(bufferSize),  // buffer_size
 		1,                  // write_flag
-		unsafe.Pointer(uintptr(w.id)),
+		bridgeOpaque(w.id),
 		nil, // read_packet
 		CCallback(C.goff_writer_write_packet_trampoline), // write_packet
 		CCallback(C.goff_writer_seek_trampoline),         // seek
@@ -1780,171 +1872,319 @@ func NewWriter(inner io.WriteSeeker) *Writer {
 	return w
 }
 
-// Free deallocates all associated resoures with a Reader
-func (r *Reader) Free() {
-	if r.freed {
+// releaseIOContext tears down the FFmpeg-side IO context. It must only run
+// once per object; callers guarantee that through sync.Once.
+//
+// The context pointer is copied into a stack local before being handed to C:
+// the struct field lives in a Go object that also holds Go pointers (the inner
+// io interfaces), and cgo forbids passing a Go pointer into such memory.
+func releaseIOContext(ctx **IOContext) {
+	if ctx == nil || *ctx == nil {
 		return
 	}
-
-	r.freed = true
-	freeReaderId(r.id)
-	C.av_free(unsafe.Pointer(r.ctx.buffer))
-	r.ctx.buffer = nil
-	C.avio_context_free(&r.ctx)
+	cctx := *ctx
+	// The buffer passed to avio_alloc_context is ours, not FFmpeg's, so free
+	// it explicitly before freeing the context itself.
+	if cctx.buffer != nil {
+		C.av_free(unsafe.Pointer(cctx.buffer))
+		cctx.buffer = nil
+	}
+	C.avio_context_free(&cctx)
+	*ctx = nil
 }
 
-// Free deallocates all associated resoures with a Reader
-func (w *Writer) Free() error {
-	if w.freed {
-		return nil
-	}
+// Free deallocates all resources associated with a Reader.
+//
+// It is safe to call Free multiple times and concurrently. Once Free returns,
+// any late callback that was already in flight resolves to a released bridge
+// and fails without touching inner.
+func (r *Reader) Free() {
+	r.once.Do(func() {
+		r.state.mu.Lock()
+		r.state.closed = true
+		r.state.mu.Unlock()
 
-	w.freed = true
-	freeWriterId(w.id)
-	C.av_free(unsafe.Pointer(w.ctx.buffer))
-	w.ctx.buffer = nil
-	C.avio_context_free(&w.ctx)
+		readers.Delete(r.id)
+		releaseIOContext(&r.ctx)
+		runtime.SetFinalizer(r, nil)
+	})
+}
+
+// Free deallocates all resources associated with a Writer.
+//
+// The returned error mirrors Error(), so an abandoned or failed output is
+// reported even if the caller forgot to check Error() first. Free is safe to
+// call repeatedly.
+func (w *Writer) Free() error {
+	w.free()
+	return w.Error()
+}
+
+func (w *Writer) free() {
+	w.once.Do(func() {
+		w.state.mu.Lock()
+		w.state.closed = true
+		w.state.mu.Unlock()
+
+		writers.Delete(w.id)
+		detachOutputWriter(w.ctx, w)
+		releaseIOContext(&w.ctx)
+		runtime.SetFinalizer(w, nil)
+	})
+}
+
+// Error returns the first error reported by the underlying io.ReadSeeker, if
+// any. Errors never reset: once a read or seek failed, Error keeps returning
+// that first error even after the Reader has been released.
+func (r *Reader) Error() error {
+	return r.state.getError()
+}
+
+// Error returns the first error reported by the underlying io.WriteSeeker, if
+// any.
+//
+// If no write error occurred, Error still reports ErrIncompleteOutput when the
+// output is not a complete file: either the writer was explicitly aborted, or
+// it was released after writing something without ever reaching a successful
+// WriteTrailer/Commit. This is how a caller tells a finished transcode apart
+// from one abandoned midway.
+func (w *Writer) Error() error {
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+	if w.state.err != nil {
+		return w.state.err
+	}
+	if w.aborted {
+		return ErrIncompleteOutput
+	}
+	if w.state.closed && !w.committed && w.written > 0 {
+		return ErrIncompleteOutput
+	}
 	return nil
 }
 
-// Error returns the last error of a reader, if any
-func (r *Reader) Error() error {
-	return r.err
+// Commit marks the writer's output as complete. It is the explicit signal that
+// a transcode finished successfully; Abort after Commit is a no-op. It is
+// called automatically by FormatContext.WriteTrailer, so callers normally do
+// not need to call it themselves.
+func (w *Writer) Commit() {
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+	if w.aborted {
+		return
+	}
+	w.committed = true
 }
 
-// Error returns the last error of a writer, if any
-func (w *Writer) Error() error {
-	return w.err
+// Abort abandons the output produced so far. The writer is frozen: later
+// callbacks fail immediately, subsequent writes are rejected and Error()
+// reports ErrIncompleteOutput. Abort is safe to call repeatedly and is a no-op
+// once Commit has been called.
+func (w *Writer) Abort() {
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+	if w.committed {
+		return
+	}
+	w.aborted = true
+}
+
+// Committed reports whether Commit has been called on this Writer.
+func (w *Writer) Committed() bool {
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+	return w.committed
+}
+
+// BytesWritten reports how many bytes the underlying io.WriteSeeker has
+// accepted so far. It is only meaningful once FFmpeg has been flushed.
+func (w *Writer) BytesWritten() int64 {
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+	return w.written
+}
+
+// lookupReader resolves the bridge id carried by a late FFmpeg callback.
+// Because bridge ids are never reused, a released Reader can never be confused
+// with a live one.
+func lookupReader(id uintptr) *Reader {
+	p, ok := readers.Load(id)
+	if !ok {
+		return nil
+	}
+	r, _ := p.(*Reader)
+	return r
+}
+
+func lookupWriter(id uintptr) *Writer {
+	p, ok := writers.Load(id)
+	if !ok {
+		return nil
+	}
+	w, _ := p.(*Writer)
+	return w
+}
+
+// lookupOutputWriter finds the Writer attached to an AVIOContext, if any. It
+// lets FormatContext.WriteTrailer mark the matching writer as complete without
+// extending the C-defined FormatContext type.
+func lookupOutputWriter(pb *IOContext) *Writer {
+	if pb == nil {
+		return nil
+	}
+	p, ok := outputWriters.Load(pb)
+	if !ok {
+		return nil
+	}
+	w, _ := p.(*Writer)
+	return w
 }
 
 //export goff_reader_read_packet
-func goff_reader_read_packet(opaque unsafe.Pointer, buf unsafe.Pointer, bufSize int) int {
-	id := int32(uintptr(opaque))
-	p, ok := readers.Load(id)
-	if !ok {
+func goff_reader_read_packet(id uintptr, buf unsafe.Pointer, bufSize int) int {
+	r := lookupReader(id)
+	if r == nil {
 		return C.AVERROR_EXTERNAL
 	}
 
-	r, ok := (p).(*Reader)
-	if !ok {
+	r.state.mu.Lock()
+	defer r.state.mu.Unlock()
+
+	if r.state.closed || r.state.err != nil {
 		return C.AVERROR_EXTERNAL
 	}
 
-	if r.err != nil {
-		return C.AVERROR_EXTERNAL
-	}
-
-	h := reflect.SliceHeader{
-		Data: uintptr(buf),
-		Cap:  bufSize,
-		Len:  bufSize,
-	}
-	goBuf := *(*[]byte)(unsafe.Pointer(&h))
-
+	goBuf := cSlice(buf, bufSize)
 	readBytes, err := r.inner.Read(goBuf)
 	if err != nil {
 		if err == io.EOF {
 			if readBytes == 0 {
 				return C.AVERROR_EOF
-			} else {
-				return readBytes
 			}
+			return readBytes
 		}
 
-		r.err = err
+		r.state.recordError(err)
 		return C.AVERROR_EXTERNAL
 	}
-
 	return readBytes
 }
 
 //export goff_reader_seek
-func goff_reader_seek(opaque unsafe.Pointer, offset int64, whence int) int64 {
-	id := int32(uintptr(opaque))
-	p, ok := readers.Load(id)
-	if !ok {
-		return -1
+func goff_reader_seek(id uintptr, offset int64, whence int) int64 {
+	r := lookupReader(id)
+	if r == nil {
+		return C.AVERROR_EXTERNAL
 	}
 
-	r, ok := (p).(*Reader)
-	if !ok {
-		return -1
+	r.state.mu.Lock()
+	defer r.state.mu.Unlock()
+
+	if r.state.closed || r.state.err != nil {
+		return C.AVERROR_EXTERNAL
 	}
 
-	if whence&C.AVSEEK_SIZE > 0 {
-		// don't seek, just return size
+	if whence&C.AVSEEK_SIZE != 0 {
+		// FFmpeg is asking for the stream size, not seeking.
 		return r.size
 	}
-	// ignore AVSEEK_FORCE
 
-	newOffset, err := r.inner.Seek(offset, io.SeekStart)
-	if err != nil {
-		r.err = err
-		return -1
+	goWhence, ok := goWhenceFromFFmpeg(whence)
+	if !ok {
+		// Unknown seek mode: fail rather than silently seeking from the start.
+		return C.AVERROR_EXTERNAL
 	}
 
+	newOffset, err := r.inner.Seek(offset, goWhence)
+	if err != nil {
+		r.state.recordError(err)
+		return C.AVERROR_EXTERNAL
+	}
 	return newOffset
 }
 
 //export goff_writer_write_packet
-func goff_writer_write_packet(opaque unsafe.Pointer, buf unsafe.Pointer, bufSize int) int {
-	id := int32(uintptr(opaque))
-	p, ok := writers.Load(id)
-	if !ok {
+func goff_writer_write_packet(id uintptr, buf unsafe.Pointer, bufSize int) int {
+	w := lookupWriter(id)
+	if w == nil {
 		return C.AVERROR_EXTERNAL
 	}
 
-	w, ok := (p).(*Writer)
-	if !ok {
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+
+	// A failed, released or aborted writer accepts nothing further.
+	if w.state.closed || w.state.err != nil || w.aborted {
 		return C.AVERROR_EXTERNAL
 	}
 
-	if w.err != nil {
-		return C.AVERROR_EXTERNAL
-	}
-
-	h := reflect.SliceHeader{
-		Data: uintptr(buf),
-		Cap:  bufSize,
-		Len:  bufSize,
-	}
-	goBuf := *(*[]byte)(unsafe.Pointer(&h))
-
+	goBuf := cSlice(buf, bufSize)
 	writtenBytes, err := w.inner.Write(goBuf)
+	if writtenBytes > 0 {
+		w.written += int64(writtenBytes)
+	}
 	if err != nil {
-		w.err = err
+		w.state.recordError(err)
 		return C.AVERROR_EXTERNAL
 	}
-
+	if writtenBytes < 0 {
+		w.state.recordError(io.ErrShortWrite)
+		return C.AVERROR_EXTERNAL
+	}
+	if writtenBytes < bufSize {
+		// An io.Writer must report a short write as io.ErrShortWrite; doing it
+		// here keeps a lying inner writer from making FFmpeg think it got the
+		// whole payload.
+		w.state.recordError(io.ErrShortWrite)
+		return C.AVERROR_EXTERNAL
+	}
 	return writtenBytes
 }
 
 //export goff_writer_seek
-func goff_writer_seek(opaque unsafe.Pointer, offset int64, whence int) int64 {
-	id := int32(uintptr(opaque))
-	p, ok := writers.Load(id)
+func goff_writer_seek(id uintptr, offset int64, whence int) int64 {
+	w := lookupWriter(id)
+	if w == nil {
+		return C.AVERROR_EXTERNAL
+	}
+
+	w.state.mu.Lock()
+	defer w.state.mu.Unlock()
+
+	if w.state.closed || w.state.err != nil || w.aborted {
+		return C.AVERROR_EXTERNAL
+	}
+
+	if whence&C.AVSEEK_SIZE != 0 {
+		// We do not know the final size while the output is being produced.
+		return C.AVERROR_EXTERNAL
+	}
+
+	goWhence, ok := goWhenceFromFFmpeg(whence)
 	if !ok {
-		return -1
+		return C.AVERROR_EXTERNAL
 	}
 
-	w, ok := (p).(*Writer)
-	if !ok {
-		return -1
-	}
-
-	if whence&C.AVSEEK_SIZE > 0 {
-		// FIXME: for now, we don't support AVSEEK_SIZE for writers
-		return -1
-	}
-	// ignore AVSEEK_FORCE
-
-	newOffset, err := w.inner.Seek(offset, io.SeekStart)
+	newOffset, err := w.inner.Seek(offset, goWhence)
 	if err != nil {
-		w.err = err
-		return -1
+		w.state.recordError(err)
+		return C.AVERROR_EXTERNAL
 	}
-
 	return newOffset
+}
+
+// goWhenceFromFFmpeg maps an FFmpeg seek `whence` (SEEK_SET/CUR/END, possibly
+// OR-ed with AVSEEK_FORCE) onto the matching io.Seek* constant.
+func goWhenceFromFFmpeg(whence int) (int, bool) {
+	switch whence &^ C.AVSEEK_FORCE {
+	case C.SEEK_SET:
+		return io.SeekStart, true
+	case C.SEEK_CUR:
+		return io.SeekCurrent, true
+	case C.SEEK_END:
+		return io.SeekEnd, true
+	}
+	return 0, false
 }
 
 // Use only if used with IOOpen
