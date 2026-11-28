@@ -3,6 +3,8 @@ package player
 import (
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dhulihan/grump/library"
@@ -17,7 +19,16 @@ import (
 )
 
 var (
+	// playMu serializes calls to Play so that only one streamer is ever
+	// installed into the speaker at a time.
+	playMu sync.Mutex
+
 	speakerInitialized = false
+
+	// currentPanel is the audio panel that is currently installed in the
+	// speaker. It is used to release the previous stream before a new one is
+	// started, so that a skipped track can never keep producing sound.
+	currentPanel *audioPanel
 
 	prevSampleRate beep.SampleRate
 )
@@ -54,7 +65,43 @@ type audioPanel struct {
 	resampler  *beep.Resampler
 	volume     *effects.Volume
 	streamer   beep.StreamSeekCloser
-	finished   bool
+
+	// finished is set as soon as playback is stopped, either by the user or
+	// because the stream ran out. Once set the panel stops feeding samples,
+	// which guarantees the old track goes silent even if its callback fires
+	// after a new track has already started.
+	finished atomic.Bool
+
+	closeOnce sync.Once
+}
+
+// Stream implements beep.Streamer. It is the single place that decides whether
+// this panel is still allowed to produce audio.
+func (p *audioPanel) Stream(samples [][2]float64) (int, bool) {
+	if p.finished.Load() {
+		p.closeStreamer()
+		return 0, false
+	}
+	return p.volume.Stream(samples)
+}
+
+// Err implements beep.Streamer.
+func (p *audioPanel) Err() error {
+	if p.finished.Load() {
+		return nil
+	}
+	return p.volume.Err()
+}
+
+// closeStreamer releases the underlying decoder exactly once.
+func (p *audioPanel) closeStreamer() {
+	if p.streamer == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		log.Trace("closing audioPanel streamer")
+		_ = p.streamer.Close()
+	})
 }
 
 // newAudioPanel creates a new audio panel.
@@ -107,24 +154,29 @@ func (bmp *BeepAudioPlayer) Play(track library.Track, repeat bool) (AudioControl
 	case "MP3":
 		s, format, err = mp3.Decode(f)
 		if err != nil {
+			f.Close()
 			return nil, err
 		}
 	case "FLAC":
 		s, format, err = flac.Decode(f)
 		if err != nil {
+			f.Close()
 			return nil, err
 		}
 	case "OGG":
 		s, format, err = vorbis.Decode(f)
 		if err != nil {
+			f.Close()
 			return nil, err
 		}
 	case "WAV":
 		s, format, err = wav.Decode(f)
 		if err != nil {
+			f.Close()
 			return nil, err
 		}
 	default:
+		f.Close()
 		return nil, fmt.Errorf("unsupported file type [%s]", track.FileType)
 	}
 
@@ -134,6 +186,9 @@ func (bmp *BeepAudioPlayer) Play(track library.Track, repeat bool) (AudioControl
 		count = -1
 	}
 
+	playMu.Lock()
+	defer playMu.Unlock()
+
 	if !speakerInitialized {
 		log.WithField("sampleRate", format.SampleRate).Debug("init speaker")
 		speaker.Init(maxSampleRate, format.SampleRate.N(time.Second/30))
@@ -142,11 +197,24 @@ func (bmp *BeepAudioPlayer) Play(track library.Track, repeat bool) (AudioControl
 
 	c.audioPanel = newAudioPanel(format.SampleRate, s, count)
 
+	// Silence and release any panel that is still installed before adding the
+	// new one. Doing this under the speaker lock means the audio thread can not
+	// be streaming the old panel while we tear it down.
+	speaker.Lock()
+	if currentPanel != nil {
+		currentPanel.finished.Store(true)
+		currentPanel.closeStreamer()
+	}
+	speaker.Unlock()
+
 	// WARNING: speaker.Play is async
-	speaker.Play(beep.Seq(c.audioPanel.volume, beep.Callback(func() {
+	speaker.Play(beep.Seq(c.audioPanel, beep.Callback(func() {
 		log.WithField("path", track.Path).Trace("streamer callback firing")
-		c.Stop()
+		// This callback runs on the audio thread with the speaker lock already
+		// held, so it must not try to take that lock again.
+		c.stopFromAudioThread()
 	})))
+	currentPanel = c.audioPanel
 
 	return &c, nil
 }
@@ -158,18 +226,30 @@ func (c *BeepController) Done() chan (bool) {
 
 // PlayState returns the current state of playing audio.
 func (c *BeepController) PlayState() (PlayState, error) {
+	if c.audioPanel == nil {
+		return PlayState{Finished: true}, nil
+	}
+
 	speaker.Lock()
-	p := c.audioPanel.streamer.Position()
+	defer speaker.Unlock()
+
+	if c.audioPanel.finished.Load() {
+		return PlayState{Finished: true}, nil
+	}
+
+	streamer := c.audioPanel.streamer
+	length := streamer.Len()
+	p := streamer.Position()
 	position := c.audioPanel.sampleRate.D(p)
-	l := c.audioPanel.streamer.Len()
-	length := c.audioPanel.sampleRate.D(l)
-	percentageComplete := float32(p) / float32(l)
+	lengthDuration := c.audioPanel.sampleRate.D(length)
+	percentageComplete := float32(0)
+	if length > 0 {
+		percentageComplete = float32(p) / float32(length)
+	}
 	volume := c.audioPanel.volume.Volume
 	speed := c.audioPanel.resampler.Ratio()
-	finished := c.audioPanel.finished
-	speaker.Unlock()
 
-	positionStatus := fmt.Sprintf("%v / %v", position.Round(time.Second), length.Round(time.Second))
+	positionStatus := fmt.Sprintf("%v / %v", position.Round(time.Second), lengthDuration.Round(time.Second))
 	volumeStatus := fmt.Sprintf("%.1f", volume)
 	speedStatus := fmt.Sprintf("%.3fx", speed)
 
@@ -178,7 +258,7 @@ func (c *BeepController) PlayState() (PlayState, error) {
 		Position: positionStatus,
 		Volume:   volumeStatus,
 		Speed:    speedStatus,
-		Finished: finished,
+		Finished: false,
 	}
 	return prog, nil
 }
@@ -188,6 +268,9 @@ func (c *BeepController) PauseToggle() bool {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return false
+	}
 	c.audioPanel.ctrl.Paused = !c.audioPanel.ctrl.Paused
 	return c.audioPanel.ctrl.Paused
 }
@@ -197,6 +280,9 @@ func (c *BeepController) Paused() bool {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return false
+	}
 	return c.audioPanel.ctrl.Paused
 }
 
@@ -205,6 +291,9 @@ func (c *BeepController) VolumeUp() {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return
+	}
 	c.audioPanel.volume.Volume += 0.1
 }
 
@@ -213,6 +302,9 @@ func (c *BeepController) VolumeDown() {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return
+	}
 	c.audioPanel.volume.Volume -= 0.1
 }
 
@@ -221,6 +313,9 @@ func (c *BeepController) SpeedUp() {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return
+	}
 	c.audioPanel.resampler.SetRatio(c.audioPanel.resampler.Ratio() * 16 / 15)
 }
 
@@ -229,6 +324,9 @@ func (c *BeepController) SpeedDown() {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return
+	}
 	c.audioPanel.resampler.SetRatio(c.audioPanel.resampler.Ratio() * 15 / 16)
 }
 
@@ -237,6 +335,10 @@ func (c *BeepController) SeekForward() error {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return nil
+	}
+
 	newPos := c.audioPanel.streamer.Position()
 	newPos += c.audioPanel.sampleRate.N(time.Second * SeekSecs)
 	if newPos < 0 {
@@ -244,6 +346,9 @@ func (c *BeepController) SeekForward() error {
 	}
 	if newPos >= c.audioPanel.streamer.Len() {
 		newPos = c.audioPanel.streamer.Len() - SeekSecs
+	}
+	if newPos < 0 {
+		newPos = 0
 	}
 	if err := c.audioPanel.streamer.Seek(newPos); err != nil {
 		return fmt.Errorf("could not seek to new position [%d]: %s", newPos, err)
@@ -256,6 +361,10 @@ func (c *BeepController) SeekBackward() error {
 	speaker.Lock()
 	defer speaker.Unlock()
 
+	if c.audioPanel == nil {
+		return nil
+	}
+
 	newPos := c.audioPanel.streamer.Position()
 	newPos -= c.audioPanel.sampleRate.N(time.Second * SeekSecs)
 	if newPos < 0 {
@@ -264,21 +373,40 @@ func (c *BeepController) SeekBackward() error {
 	if newPos >= c.audioPanel.streamer.Len() {
 		newPos = c.audioPanel.streamer.Len() - 1
 	}
+	if newPos < 0 {
+		newPos = 0
+	}
 	if err := c.audioPanel.streamer.Seek(newPos); err != nil {
 		return fmt.Errorf("could not seek to new position [%d]: %s", newPos, err)
 	}
 	return nil
 }
 
-// Stop must be thread safe
+// Stop stops playback immediately and releases the decoder. It is safe to call
+// multiple times and from any goroutine.
+//
+// The audio thread invokes beep callbacks while holding the speaker lock, so
+// Stop takes that lock before touching the panel; that serializes it against a
+// stream in progress. The flag is flipped before the lock so a callback that is
+// already inside Stream stops producing on its next call without waiting.
 func (c *BeepController) Stop() {
-	// free up streamer
-	// NOTE: this will cause the stremer to finish, and the seq callback will
-	// fire
-	c.audioPanel.finished = true
-
-	if c.audioPanel.streamer != nil {
-		log.Trace("closing audioPanel streamer")
-		c.audioPanel.streamer.Close()
+	if c.audioPanel == nil {
+		return
 	}
+
+	c.audioPanel.finished.Store(true)
+
+	speaker.Lock()
+	c.audioPanel.closeStreamer()
+	speaker.Unlock()
+}
+
+// stopFromAudioThread is used by the beep completion callback. The speaker lock
+// is already held by the audio thread there, so it must not take it again.
+func (c *BeepController) stopFromAudioThread() {
+	if c.audioPanel == nil {
+		return
+	}
+	c.audioPanel.finished.Store(true)
+	c.audioPanel.closeStreamer()
 }
