@@ -77,7 +77,25 @@ async fn closes(stream: &mut TcpStream) {
     );
 }
 
-async fn enter_play() -> TcpStream {
+/// Waits up to `limit` for the server to close the socket, panicking on a
+/// lingering session or on a read that never finishes.
+async fn closes_within(stream: &mut TcpStream, limit: Duration) {
+    assert_eq!(
+        timeout(limit, stream.read(&mut [0]))
+            .await
+            .expect("server closed the socket before the limit")
+            .unwrap(),
+        0
+    );
+}
+
+/// Drives the real Login and Configuration phases up to the initial position
+/// packet, returning the stream and the position the client must confirm.
+///
+/// The stream is positioned immediately after `SynchronizePlayerPosition`, so
+/// callers observe exactly what the server sends before any teleport
+/// confirmation.
+async fn reach_position() -> (TcpStream, SynchronizePlayerPosition) {
     let mut stream = connect(777).await;
     start(&mut stream, "Notch").await;
     let frame = reply(&mut stream).await;
@@ -236,11 +254,11 @@ async fn enter_play() -> TcpStream {
     let position = SynchronizePlayerPosition::unpack(&mut frame.body.as_slice()).unwrap();
     assert_eq!(position.flags.0, 0);
     assert_eq!(position.y.0, 100.0);
-    // Routine setup messages may precede the teleport acknowledgement.
-    PacketFrame::new(0x0D, Vec::new())
-        .write(&mut stream)
-        .await
-        .unwrap();
+    (stream, position)
+}
+
+/// Sends the teleport confirmation that matches `position` exactly.
+async fn confirm_teleport(stream: &mut TcpStream, position: &SynchronizePlayerPosition) {
     PacketFrame::new(
         0,
         ConfirmTeleportation {
@@ -254,14 +272,20 @@ async fn enter_play() -> TcpStream {
         .pack()
         .unwrap(),
     )
-    .write(&mut stream)
+    .write(stream)
     .await
     .unwrap();
-    let frame = reply(&mut stream).await;
+}
+
+/// Reads the fixed world payload and asserts its established order.
+async fn expect_world(stream: &mut TcpStream) {
+    // World data only follows the teleport confirmation, beginning with the
+    // spawn position.
+    let frame = reply(stream).await;
     assert_eq!(frame.packet_id.0, 0x63);
     let spawn = SetDefaultSpawnPosition::unpack(&mut frame.body.as_slice()).unwrap();
     assert_eq!(spawn.location.y, 100);
-    let frame = reply(&mut stream).await;
+    let frame = reply(stream).await;
     assert_eq!(frame.packet_id.0, 0x27);
     assert_eq!(
         GameEvent::unpack(&mut frame.body.as_slice())
@@ -270,9 +294,9 @@ async fn enter_play() -> TcpStream {
             .0,
         13
     );
-    assert_eq!(reply(&mut stream).await.packet_id.0, 0x60);
-    assert_eq!(reply(&mut stream).await.packet_id.0, 0x0C);
-    let frame = reply(&mut stream).await;
+    assert_eq!(reply(stream).await.packet_id.0, 0x60);
+    assert_eq!(reply(stream).await.packet_id.0, 0x0C);
+    let frame = reply(stream).await;
     assert_eq!(frame.packet_id.0, 0x2E);
     let mut body = frame.body.as_slice();
     let chunk = ChunkDataAndUpdateLight::unpack(&mut body).unwrap();
@@ -303,9 +327,17 @@ async fn enter_play() -> TcpStream {
             .all(|layer| layer.0 == vec![255; 2048])
     );
     assert!((0..26).all(|layer| chunk.sky_light_mask.get(layer) && chunk.empty_block_light_mask.get(layer)));
-    let frame = reply(&mut stream).await;
+    let frame = reply(stream).await;
     assert_eq!(frame.packet_id.0, 0x0B);
     assert_eq!(frame.body, [1]);
+}
+
+/// Drives the full Login, Configuration and Play entry through to live world
+/// data, leaving the stream positioned before the first Keep Alive.
+async fn enter_play() -> TcpStream {
+    let (mut stream, position) = reach_position().await;
+    confirm_teleport(&mut stream, &position).await;
+    expect_world(&mut stream).await;
     stream
 }
 
@@ -342,6 +374,101 @@ async fn rejects_wrong_keep_alive_id() {
     packet.id.0 += 1;
     echo_keep_alive(&mut stream, &packet).await;
     closes(&mut stream).await;
+}
+
+/// Asserts the server sends nothing at all for a short window.
+async fn stays_silent(stream: &mut TcpStream) {
+    assert!(
+        timeout(Duration::from_millis(100), stream.read(&mut [0]))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn withholds_world_data_before_the_teleport_confirmation() {
+    let (mut stream, _position) = reach_position().await;
+    // The server has sent Login and the position packet only. Until the client
+    // confirms, no spawn position, game event, chunk data or batch finish may
+    // appear, and no Keep Alive is sent either.
+    stays_silent(&mut stream).await;
+}
+
+#[tokio::test]
+async fn releases_world_data_once_and_then_only_keep_alive() {
+    // `enter_play` asserts the full world payload appears in order exactly once.
+    let mut stream = enter_play().await;
+    // The next packet after the payload is a Keep Alive, not a repeated world
+    // packet, so the confirmation released the world data a single time.
+    let first = keep_alive(&mut stream).await;
+    echo_keep_alive(&mut stream, &first).await;
+    stays_silent(&mut stream).await;
+}
+
+#[tokio::test]
+async fn ignores_unrelated_packets_before_the_teleport_confirmation() {
+    let (mut stream, position) = reach_position().await;
+    // Routine setup traffic before the confirmation is harmless and must not
+    // release world data or be treated as the confirmation.
+    PacketFrame::new(0x0D, Vec::new())
+        .write(&mut stream)
+        .await
+        .unwrap();
+    stays_silent(&mut stream).await;
+    confirm_teleport(&mut stream, &position).await;
+    expect_world(&mut stream).await;
+}
+
+#[tokio::test]
+async fn rejects_a_repeated_teleport_confirmation() {
+    let (mut stream, position) = reach_position().await;
+    confirm_teleport(&mut stream, &position).await;
+    expect_world(&mut stream).await;
+    keep_alive(&mut stream).await;
+    // A second, identical confirmation is a protocol error.
+    confirm_teleport(&mut stream, &position).await;
+    closes(&mut stream).await;
+}
+
+#[tokio::test]
+async fn rejects_a_teleport_confirmation_with_a_wrong_position() {
+    let (mut stream, mut position) = reach_position().await;
+    position.y.0 = 99.0;
+    confirm_teleport(&mut stream, &position).await;
+    closes(&mut stream).await;
+}
+
+#[tokio::test]
+async fn rejects_a_teleport_confirmation_with_a_wrong_rotation() {
+    let (mut stream, mut position) = reach_position().await;
+    position.yaw.0 = 45.0;
+    confirm_teleport(&mut stream, &position).await;
+    closes(&mut stream).await;
+}
+
+#[tokio::test]
+async fn rejects_a_keep_alive_reply_before_the_teleport_confirmation() {
+    let (mut stream, _position) = reach_position().await;
+    // No Keep Alive has been sent yet, so this reply is unsolicited.
+    echo_keep_alive(&mut stream, &KeepAlive { id: 1.into() }).await;
+    closes(&mut stream).await;
+}
+
+#[tokio::test]
+async fn teleport_deadline_closes_an_unconfirmed_session() {
+    let (mut stream, _position) = reach_position().await;
+    // The client never confirms the teleport. The server sends nothing else and
+    // must close the socket on its own teleport deadline.
+    closes_within(&mut stream, Duration::from_secs(20)).await;
+}
+
+#[tokio::test]
+async fn keep_alive_deadline_closes_a_silent_session() {
+    let mut stream = enter_play().await;
+    // Read the first Keep Alive but never reply; its reply deadline closes the
+    // connection even though the teleport was already confirmed.
+    keep_alive(&mut stream).await;
+    closes_within(&mut stream, Duration::from_secs(20)).await;
 }
 
 #[tokio::test]

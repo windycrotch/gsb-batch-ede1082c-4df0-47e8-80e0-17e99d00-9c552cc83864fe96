@@ -2,7 +2,8 @@
 
 `server` is a minimal Minecraft server supporting Status and offline Login
 for protocol 777, vanilla Configuration registries and connection-only Play.
-Play initializes a spectator at (8, 100, 8), sends one empty chunk and maintains
+Play initializes a spectator at (8, 100, 8); it withholds the world payload
+until the client confirms the teleport, then sends one empty chunk and maintains
 the connection with Keep Alive. No world simulation is implemented.
 
 ## Scope and limitations
@@ -41,9 +42,11 @@ the connection with Keep Alive. No world simulation is implemented.
   `connection/configuration.rs` negotiates Known Packs and sends the fixed
   vanilla registry set before Finish Configuration. Its boolean result
   indicates acknowledgement or controlled rejection; the coordinator owns
-  routing and socket shutdown. `connection/play.rs` initializes the spectator
-  and validates the echoed teleport ID, position and rotation. Other bounded
-  frames are discarded because gameplay is outside this connection demo.
+  routing and socket shutdown. `connection/play.rs` sends Login and the initial
+  position packet, then waits for the client's exact teleport confirmation
+  before releasing the world payload and Keep Alive; a repeated, mismatched, or
+  out-of-order reply closes the connection. Other bounded frames are discarded
+  because gameplay is outside this connection demo.
 
 Login accepts only protocol 777 and nonempty ASCII usernames containing
 letters, digits or underscores (maximum 16 UTF-16 units). Offline UUIDs use
@@ -96,6 +99,10 @@ duplex streams. `tests/status.rs` uses async Tokio loopback servers and clients,
 The client drives the
 protocol with `PacketFrame` sequences, asserting the JSON answer, the echoed
 pong, and clean connection closure on protocol violations.
+`tests/login.rs` drives the real Login, Configuration and Play exchange over
+TCP, including the teleport-confirmation gate: world data is withheld before the
+confirmation, released once after it, and the socket closes on repeated or
+mismatched confirmations and on either deadline.
 
 Clippy's strict lint level applies to production code only; it is run without
 `--all-targets`, and tests are verified by `cargo test` alone. Test code
