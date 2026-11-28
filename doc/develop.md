@@ -32,6 +32,16 @@ Use static code analysis and tests frequently during development process, there 
 
 Keep unittest coverage reasonably high (>=80%) where possible.
 
+### Offline batch tests
+
+The resumable-batch tests do not require a real `ffmpeg`/`ffprobe`. The helper
+programs under `testdata/fakehelpers/` carry the `helper` build tag and are
+compiled on demand by the test suite (see `fake_tools_test.go`) into a
+temporary directory that is put first on `$PATH`. Their behaviour is driven by
+the `EASE_FAKE_FFMPEG_*` and `EASE_FAKE_FFPROBE_*` environment variables, which
+let a test deterministically force encoding failures, metric failures or
+missing VMAF result files without any network access or real video tooling.
+
 ## Build
 
 To build a binary for host target and architecture:

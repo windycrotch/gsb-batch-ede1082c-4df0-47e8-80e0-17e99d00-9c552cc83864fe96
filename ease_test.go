@@ -204,7 +204,9 @@ func Test_RunApp_Run_MisalignedFrames(t *testing.T) {
 
 	var expErr *AppError
 	it.Must(t, errors.As(gotErr, &expErr), "Expecting error of type AppError: got = %v", gotErr)
-	wantErrMsg := "VQM calculations had errors, see log for reasons"
+	// A metric failure no longer aborts the whole run: the entry is recorded
+	// as a failed batch entry and the run ends with a non-zero exit code.
+	wantErrMsg := "batch entr(ies) failed"
 	it.Should(t, strings.Contains(gotErr.Error(), wantErrMsg), "got = %v, want to contain %v", gotErr, wantErrMsg)
 }
 

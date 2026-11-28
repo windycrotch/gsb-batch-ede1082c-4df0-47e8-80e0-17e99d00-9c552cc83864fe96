@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/evolution-gaming/ease/internal/batch"
 	"github.com/evolution-gaming/ease/internal/encoding"
 	"github.com/evolution-gaming/ease/internal/logging"
 )
@@ -100,6 +101,26 @@ func isNonEmptyDir(path string) bool {
 
 	n, _ := fs.Readdirnames(1)
 	return len(n) == 1
+}
+
+// hasForeignContent reports whether dir contains anything that is not ease's
+// own batch bookkeeping directory.
+//
+// A directory holding only the ".ease" state/lock directory is considered a
+// batch directory this tool owns, even before the first state document is
+// written (e.g. while two processes race to acquire the batch lock).
+func hasForeignContent(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Name() == batch.StateDirName {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // fileExists is simple helper to check if file exists.

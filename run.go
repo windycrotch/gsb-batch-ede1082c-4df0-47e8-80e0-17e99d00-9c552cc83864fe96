@@ -16,11 +16,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/evolution-gaming/ease/internal/analysis"
+	"github.com/evolution-gaming/ease/internal/batch"
 	"github.com/evolution-gaming/ease/internal/encoding"
 	"github.com/evolution-gaming/ease/internal/logging"
 	"github.com/evolution-gaming/ease/internal/metric"
+	"github.com/evolution-gaming/ease/internal/safelock"
 	"github.com/evolution-gaming/ease/internal/tools"
 	"github.com/evolution-gaming/ease/internal/vqm"
 	"github.com/jszwec/csvutil"
@@ -38,9 +41,9 @@ Examples:
   ease run -plan plan.json -out-dir path/to/output/dir`
 
 	app := &App{
-		fs:     flag.NewFlagSet("run", flag.ContinueOnError),
-		gf:     globalFlags{},
-		mStore: metric.NewStore(),
+		fs:  flag.NewFlagSet("run", flag.ContinueOnError),
+		gf:  globalFlags{},
+		now: time.Now,
 	}
 	app.gf.Register(app.fs)
 	app.fs.StringVar(&app.flPlan, "plan", "", "Encoding plan configuration file")
@@ -67,8 +70,12 @@ type App struct {
 	gf globalFlags
 	// Dry run mode flag
 	flDryRun bool
-	// Encoding and VQ metric store
-	mStore *metric.Store
+	// Batch state of the current run.
+	state *batch.State
+	// Cross-process batch lock, held for the whole duration of the run.
+	lock *safelock.FileLock
+	// Clock, overridable in tests.
+	now func() time.Time
 }
 
 // init will do App state initialization.
@@ -111,8 +118,11 @@ func (a *App) init(args []string) error {
 		}
 	}
 
-	// Do not write over existing output directory.
-	if isNonEmptyDir(a.flOutDir) {
+	// Do not write over an existing non-empty output directory, unless its
+	// only content is ease's own batch bookkeeping directory (state and/or
+	// lock) or it already contains a batch state written by this tool. In
+	// those cases the run is treated as a resume of that batch.
+	if isNonEmptyDir(a.flOutDir) && !batch.HasState(a.flOutDir) && hasForeignContent(a.flOutDir) {
 		return &AppError{exitCode: 1, msg: fmt.Sprintf("non-empty out dir: %s", a.flOutDir)}
 	}
 
@@ -126,150 +136,201 @@ func (a *App) init(args []string) error {
 	return nil
 }
 
-// encode will run encoding stage of plan execution.
-func (a *App) encode(plan encoding.Plan) error {
-	result, err := plan.Run()
-	// Make sure to log any errors from RunResults.
-	if ur := unrollResultErrors(result.RunResults); ur != "" {
-		logging.Infof("Run had following ERRORS:\n%s", ur)
+// runEncodeEntry executes the encoding stage of a single batch entry.
+func (a *App) runEncodeEntry(e *batch.Entry) (metric.Record, error) {
+	cmd := a.planCommand(e)
+	logging.Infof("Encoding %s -> %s", e.SourceFile, e.CompressedFile)
+	rr := cmd.Run()
+	if ur := rr.Output(); ur != "" {
+		logging.Debugf("Encoder output for %s:\n%s", e.Name, ur)
 	}
+	if len(rr.Errors) != 0 {
+		return metric.Record{}, fmt.Errorf("encoding %s: %s", e.Name, unrollResultErrors([]encoding.RunResult{rr}))
+	}
+
+	return metric.Record{
+		Name:             rr.Name,
+		SourceFile:       rr.SourceFile,
+		CompressedFile:   rr.CompressedFile,
+		Cmd:              rr.Cmd,
+		HStime:           rr.Stats.HStime,
+		HUtime:           rr.Stats.HUtime,
+		HElapsed:         rr.Stats.HElapsed,
+		Stime:            rr.Stats.Stime,
+		Utime:            rr.Stats.Utime,
+		Elapsed:          rr.Stats.Elapsed,
+		MaxRss:           rr.Stats.MaxRss,
+		VideoDuration:    rr.VideoDuration,
+		AvgEncodingSpeed: rr.AvgEncodingSpeed,
+	}, nil
+}
+
+// planCommand reconstructs the executable encoder command for a batch
+// entry.
+func (a *App) planCommand(e *batch.Entry) encoding.EncoderCmd {
+	return encoding.EncoderCmd{
+		Name:           e.Name,
+		SourceFile:     e.SourceFile,
+		CompressedFile: e.CompressedFile,
+		OutputFile:     e.OutputFile,
+		LogFile:        e.LogFile,
+		Cmd:            e.Cmd,
+	}
+}
+
+// measureEntry executes the VQM metric stage of a single batch entry and
+// returns the fully populated metric record.
+func (a *App) measureEntry(e *batch.Entry, rec metric.Record) (metric.Record, error) {
+	// Derive result file path.
+	resFile := strings.TrimSuffix(rec.CompressedFile, filepath.Ext(rec.CompressedFile)) + "_vqm.json"
+	// Create VMAF tool configuration.
+	vmafCfg := vqm.FfmpegVMAFConfig{
+		FfmpegPath:         a.cfg.FfmpegPath.Value(),
+		FfmpegVMAFTemplate: a.cfg.FfmpegVMAFTemplate.Value(),
+		ResultFile:         resFile,
+	}
+
+	vqmTool, err := vqm.NewFfmpegVMAF(&vmafCfg, rec.CompressedFile, rec.SourceFile)
 	if err != nil {
-		return fmt.Errorf("plan run: %w", err)
+		return rec, fmt.Errorf("initializing VQM tool: %w", err)
 	}
 
-	// Store encoding related metrics into mStore.
-	for _, res := range result.RunResults {
-		id := a.mStore.Insert(metric.Record{
-			Name:             res.Name,
-			SourceFile:       res.SourceFile,
-			CompressedFile:   res.CompressedFile,
-			Cmd:              res.Cmd,
-			HStime:           res.Stats.HStime,
-			HUtime:           res.Stats.HUtime,
-			HElapsed:         res.Stats.HElapsed,
-			Stime:            res.Stats.Stime,
-			Utime:            res.Stats.Utime,
-			Elapsed:          res.Stats.Elapsed,
-			MaxRss:           res.Stats.MaxRss,
-			VideoDuration:    res.VideoDuration,
-			AvgEncodingSpeed: res.AvgEncodingSpeed,
-		})
-		logging.Debugf("Storing record (id=%v) with encoding metrics", id)
+	logging.Infof("Start measuring VQMs for %s", rec.CompressedFile)
+	if err = vqmTool.Measure(); err != nil {
+		return rec, fmt.Errorf("failed to calculate VQM for %s: %w", rec.CompressedFile, err)
 	}
 
-	// Do VQM calculations for encoded videos.
-	vqmFailed := false
-	for _, id := range a.mStore.GetIDs() {
-		record, err := a.mStore.Get(id)
-		if err != nil {
-			vqmFailed = true
-			logging.Infof("Error retrieving record from metric store: %s", err)
-			continue
-		}
+	res, err := vqmTool.GetMetrics()
+	if err != nil {
+		return rec, fmt.Errorf("getting metrics for %s: %w", rec.CompressedFile, err)
+	}
+	vqmUsageStat := vqmTool.UsageStat()
 
-		// Derive result file path.
-		resFile := strings.TrimSuffix(record.CompressedFile, filepath.Ext(record.CompressedFile)) + "_vqm.json"
-		// Create VMAF tool configuration.
-		vmafCfg := vqm.FfmpegVMAFConfig{
-			FfmpegPath:         a.cfg.FfmpegPath.Value(),
-			FfmpegVMAFTemplate: a.cfg.FfmpegVMAFTemplate.Value(),
-			ResultFile:         resFile,
-		}
-
-		vqmTool, err := vqm.NewFfmpegVMAF(&vmafCfg, record.CompressedFile, record.SourceFile)
-		if err != nil {
-			vqmFailed = true
-			logging.Infof("Error while initializing VQM tool: %s", err)
-			continue
-		}
-
-		logging.Infof("Start measuring VQMs for %s", record.CompressedFile)
-		if err = vqmTool.Measure(); err != nil {
-			vqmFailed = true
-			logging.Infof("Failed to calculate VQM for %s due to error: %s", record.CompressedFile, err)
-			continue
-		}
-
-		res, err := vqmTool.GetMetrics()
-		if err != nil {
-			vqmFailed = true
-			logging.Infof("Error while getting metrics for %s: %s", record.CompressedFile, err)
-			continue
-		}
-		vqmUsageStat := vqmTool.UsageStat()
-
-		fs, err := analysis.GetFrameStats(record.CompressedFile, a.cfg.FfprobePath.Value())
-		if err != nil {
-			logging.Infof("Error while getting per-frame stats for %s: %s", record.CompressedFile, err)
-			continue
-		}
-
-		brate, err := fs.ToBitrate()
-		if err != nil {
-			logging.Infof("Error while getting bitrate for %s: %s", record.CompressedFile, err)
-			continue
-		}
-
-		// Update record with VQ metrics.
-		record.VQMResultFile = resFile
-		record.VQMStime = vqmUsageStat.Stime
-		record.VQMUtime = vqmUsageStat.Utime
-		record.VQMElapsed = vqmUsageStat.Elapsed
-
-		record.PSNRMin = res.PSNR.Min
-		record.PSNRMax = res.PSNR.Max
-		record.PSNRMean = res.PSNR.Mean
-		record.PSNRHarmonicMean = res.PSNR.HarmonicMean
-		record.PSNRStDev = res.PSNR.StDev
-		record.PSNRVariance = res.PSNR.Variance
-
-		record.VMAFMin = res.VMAF.Min
-		record.VMAFMax = res.VMAF.Max
-		record.VMAFMean = res.VMAF.Mean
-		record.VMAFHarmonicMean = res.VMAF.HarmonicMean
-		record.VMAFStDev = res.VMAF.StDev
-		record.VMAFVariance = res.VMAF.Variance
-
-		record.MS_SSIMMin = res.MS_SSIM.Min
-		record.MS_SSIMMax = res.MS_SSIM.Max
-		record.MS_SSIMMean = res.MS_SSIM.Mean
-		record.MS_SSIMHarmonicMean = res.MS_SSIM.HarmonicMean
-		record.MS_SSIMStDev = res.MS_SSIM.StDev
-		record.MS_SSIMVariance = res.MS_SSIM.Variance
-
-		record.BitrateMax = slices.Max(brate)
-		record.BitrateMin = slices.Min(brate)
-		record.BitrateMean = stat.Mean(brate, nil)
-
-		if err := a.mStore.Update(id, record); err != nil {
-			vqmFailed = true
-			logging.Infof("Error updating record (id=%v) for %s: %s", id, record.CompressedFile, err)
-			continue
-		}
-		logging.Debugf("Updating record (id=%v) with VQ metrics", id)
-		logging.Infof("Done measuring VQMs for %s", record.CompressedFile)
+	fs, err := analysis.GetFrameStats(rec.CompressedFile, a.cfg.FfprobePath.Value())
+	if err != nil {
+		return rec, fmt.Errorf("getting per-frame stats for %s: %w", rec.CompressedFile, err)
 	}
 
-	if vqmFailed {
-		return errors.New("VQM calculations had errors, see log for reasons")
+	brate, err := fs.ToBitrate()
+	if err != nil {
+		return rec, fmt.Errorf("getting bitrate for %s: %w", rec.CompressedFile, err)
 	}
 
+	// Update record with VQ metrics.
+	rec.VQMResultFile = resFile
+	rec.VQMStime = vqmUsageStat.Stime
+	rec.VQMUtime = vqmUsageStat.Utime
+	rec.VQMElapsed = vqmUsageStat.Elapsed
+
+	rec.PSNRMin = res.PSNR.Min
+	rec.PSNRMax = res.PSNR.Max
+	rec.PSNRMean = res.PSNR.Mean
+	rec.PSNRHarmonicMean = res.PSNR.HarmonicMean
+	rec.PSNRStDev = res.PSNR.StDev
+	rec.PSNRVariance = res.PSNR.Variance
+
+	rec.VMAFMin = res.VMAF.Min
+	rec.VMAFMax = res.VMAF.Max
+	rec.VMAFMean = res.VMAF.Mean
+	rec.VMAFHarmonicMean = res.VMAF.HarmonicMean
+	rec.VMAFStDev = res.VMAF.StDev
+	rec.VMAFVariance = res.VMAF.Variance
+
+	rec.MS_SSIMMin = res.MS_SSIM.Min
+	rec.MS_SSIMMax = res.MS_SSIM.Max
+	rec.MS_SSIMMean = res.MS_SSIM.Mean
+	rec.MS_SSIMHarmonicMean = res.MS_SSIM.HarmonicMean
+	rec.MS_SSIMStDev = res.MS_SSIM.StDev
+	rec.MS_SSIMVariance = res.MS_SSIM.Variance
+
+	rec.BitrateMax = slices.Max(brate)
+	rec.BitrateMin = slices.Min(brate)
+	rec.BitrateMean = stat.Mean(brate, nil)
+
+	logging.Infof("Done measuring VQMs for %s", rec.CompressedFile)
+	return rec, nil
+}
+
+// execute runs every pending entry through its encoding and metric stages,
+// persisting the batch state around each transition.
+func (a *App) execute() error {
+	for _, e := range a.state.PendingEntries() {
+		// Encoding stage. Entries that already have a compressed artifact
+		// (e.g. interrupted during the metric stage) still go through the
+		// full entry flow, but the encoding command is only re-run when the
+		// entry did not reach the measuring stage.
+		rec := e.Record
+		if e.Status != batch.StatusMeasuring {
+			if err := a.state.MarkEncoding(e, a.now()); err != nil {
+				return fmt.Errorf("persisting batch state: %w", err)
+			}
+			r, err := a.runEncodeEntry(e)
+			if err != nil {
+				logging.Infof("Entry failed: %s", err)
+				if mErr := a.state.MarkFailed(e, err, a.now()); mErr != nil {
+					return fmt.Errorf("persisting batch state: %w", mErr)
+				}
+				continue
+			}
+			rec = r
+		}
+
+		// Metric stage. The measuring status is persisted before any work,
+		// so an interrupted process can never leave the entry completed. The
+		// record is (re)seeded with the entry's artifact paths because an
+		// interrupted measuring entry may only hold a partial record, while
+		// any encoding statistics already measured are preserved.
+		rec.Name = e.Name
+		rec.SourceFile = e.SourceFile
+		rec.CompressedFile = e.CompressedFile
+		rec.Cmd = e.Cmd
+		// Persist the encoding-stage record alongside the measuring status,
+		// so an interruption during metric calculation keeps the encoding
+		// statistics for the resumed run.
+		e.Record = rec
+		if err := a.state.MarkMeasuring(e, a.now()); err != nil {
+			return fmt.Errorf("persisting batch state: %w", err)
+		}
+		rec, err := a.measureEntry(e, rec)
+		if err != nil {
+			logging.Infof("Entry failed: %s", err)
+			if mErr := a.state.MarkFailed(e, err, a.now()); mErr != nil {
+				return fmt.Errorf("persisting batch state: %w", mErr)
+			}
+			continue
+		}
+
+		if err := a.state.MarkCompleted(e, rec, a.now()); err != nil {
+			return fmt.Errorf("persisting batch state: %w", err)
+		}
+	}
+
+	if failed := a.state.FailedEntries(); len(failed) > 0 {
+		names := make([]string, 0, len(failed))
+		for _, e := range failed {
+			names = append(names, e.Name)
+		}
+		return fmt.Errorf("%d batch entr(ies) failed: %s", len(failed), strings.Join(names, ", "))
+	}
 	return nil
 }
 
 // analyse will run analysis stage of plan execution.
 func (a *App) analyse() error {
-	for _, id := range a.mStore.GetIDs() {
-		v, err := a.mStore.Get(id)
-		if err != nil {
-			return fmt.Errorf("fetching record by id (%v): %w", id, err)
+	for _, e := range a.state.Entries {
+		// Failed or otherwise incomplete entries have no usable artifacts,
+		// they must not break plot generation for the rest of the batch.
+		if e.Status != batch.StatusCompleted {
+			logging.Infof("Skip analysis for incomplete entry: %s (status=%s)", e.Name, e.Status)
+			continue
 		}
+		v := e.Record
 		// Create separate dir for results.
 		base := path.Base(v.CompressedFile)
 		base = strings.TrimSuffix(base, path.Ext(base))
 		logging.Infof("Analysing %s", v.CompressedFile)
 		resDir := path.Join(a.flOutDir, base)
-		if err = os.MkdirAll(resDir, os.FileMode(0o755)); err != nil {
+		if err := os.MkdirAll(resDir, os.FileMode(0o755)); err != nil {
 			return fmt.Errorf("creating directory: %w", err)
 		}
 
@@ -358,18 +419,74 @@ func (a *App) analyse() error {
 	return nil
 }
 
-// saveReport writes recorded metrics to report file.
-func (a *App) saveReport() error {
-	ids := a.mStore.GetIDs()
-	report := make([]metric.Record, 0, len(ids))
-	for _, id := range ids {
-		r, err := a.mStore.Get(id)
-		if err != nil {
-			return fmt.Errorf("getting record (id=%v) from metric store: %w", id, err)
-		}
-		report = append(report, r)
-	}
+// reportRowCompleted is the CSV representation of a completed entry in a
+// mixed (partially failed) report. It carries the historical metric columns
+// plus the explicit Status/Error columns that align it with failed rows.
+type reportRowCompleted struct {
+	metric.Record
+	Status string `csv:"Status"`
+	Error  string `csv:"Error,omitempty"`
+}
 
+// reportRowFailed is the CSV representation of an entry that did not
+// complete. Metric columns are left empty (never written as 0) so missing
+// metrics cannot be mistaken for real, measured zero values in statistics.
+type reportRowFailed struct {
+	Name             string
+	SourceFile       string
+	CompressedFile   string
+	VQMResultFile    string
+	Cmd              string
+	HStime           string
+	HUtime           string
+	HElapsed         string
+	Stime            string
+	Utime            string
+	Elapsed          string
+	VQMStime         string
+	VQMUtime         string
+	VQMElapsed       string
+	MaxRss           string
+	VideoDuration    string
+	AvgEncodingSpeed string
+
+	PSNRMin          string
+	PSNRMax          string
+	PSNRMean         string
+	PSNRHarmonicMean string
+	PSNRStDev        string
+	PSNRVariance     string
+
+	MS_SSIMMin          string
+	MS_SSIMMax          string
+	MS_SSIMMean         string
+	MS_SSIMHarmonicMean string
+	MS_SSIMStDev        string
+	MS_SSIMVariance     string
+
+	VMAFMin          string
+	VMAFMax          string
+	VMAFMean         string
+	VMAFHarmonicMean string
+	VMAFStDev        string
+	VMAFVariance     string
+
+	BitrateMin  string
+	BitrateMax  string
+	BitrateMean string
+
+	Status string `csv:"Status"`
+	Error  string `csv:"Error,omitempty"`
+}
+
+// saveReport writes recorded metrics to report file.
+//
+// The report always covers every entry of the batch. Completed entries are
+// rendered with the historical metric columns; failed entries carry an
+// explicit "failed" status and an empty cell for every metric instead of a
+// zero value. When all entries completed the report has the exact same
+// columns as before batch state was introduced.
+func (a *App) saveReport() error {
 	reportPath := path.Join(a.flOutDir, a.cfg.ReportFileName.Value())
 	reportOut, err := os.Create(reportPath)
 	if err != nil {
@@ -378,10 +495,66 @@ func (a *App) saveReport() error {
 	defer reportOut.Close()
 
 	w := csv.NewWriter(reportOut)
-	if err := csvutil.NewEncoder(w).Encode(report); err != nil {
-		return fmt.Errorf("writing CSV report: %w", err)
+	defer w.Flush()
+
+	anyFailed := len(a.state.FailedEntries()) > 0
+	// A single encoder is used so the CSV header is written exactly once.
+	enc := csvutil.NewEncoder(w)
+	headerWritten := false
+	writeHeader := func(row any) error {
+		if headerWritten {
+			return nil
+		}
+		headerWritten = true
+		return enc.EncodeHeader(row)
 	}
-	w.Flush()
+
+	for _, e := range a.state.Entries {
+		if e.Status == batch.StatusCompleted {
+			if !anyFailed {
+				// All-success report: keep the exact historical
+				// metric.Record layout, no batch-specific columns.
+				row := e.Record
+				if err := writeHeader(row); err != nil {
+					return fmt.Errorf("writing CSV report header: %w", err)
+				}
+				if err := enc.Encode(row); err != nil {
+					return fmt.Errorf("writing CSV report: %w", err)
+				}
+				continue
+			}
+
+			// Mixed report: align completed rows with the failed-row
+			// columns and mark them explicitly.
+			row := reportRowCompleted{
+				Record: e.Record,
+				Status: string(batch.StatusCompleted),
+			}
+			if err := writeHeader(row); err != nil {
+				return fmt.Errorf("writing CSV report header: %w", err)
+			}
+			if err := enc.Encode(row); err != nil {
+				return fmt.Errorf("writing CSV report: %w", err)
+			}
+			continue
+		}
+
+		row := reportRowFailed{
+			Name:           e.Name,
+			SourceFile:     e.SourceFile,
+			CompressedFile: e.CompressedFile,
+			VQMResultFile:  e.VQMResultFile,
+			Cmd:            e.Cmd,
+			Status:         string(batch.StatusFailed),
+			Error:          e.FailureReason,
+		}
+		if err := writeHeader(row); err != nil {
+			return fmt.Errorf("writing CSV report header: %w", err)
+		}
+		if err := enc.Encode(row); err != nil {
+			return fmt.Errorf("writing CSV report: %w", err)
+		}
+	}
 
 	return nil
 }
@@ -418,27 +591,90 @@ func (a *App) Run(args []string) error {
 	}
 	plan := encoding.NewPlan(pc, outDirPath)
 
-	// Early return in "dry run" mode.
+	// Early return in "dry run" mode. No lock or batch state is created.
 	if a.flDryRun {
 		logging.Info("Dry run mode finished!")
 		return nil
 	}
 
-	// Run encode stage.
-	if err = a.encode(plan); err != nil {
+	// Acquire the exclusive batch lock before creating or touching any
+	// artifact. A concurrent run fails here with a non-zero exit and leaves
+	// this process's state and products untouched.
+	lock, err := batch.AcquireLock(outDirPath)
+	if err != nil {
+		if errors.Is(err, safelock.ErrLocked) {
+			return &AppError{
+				exitCode: 1,
+				msg: fmt.Sprintf(
+					"another ease run process is already working on batch directory %q; wait for it to finish or remove the stale lock %s",
+					outDirPath, batch.LockFilePath(outDirPath),
+				),
+			}
+		}
 		return &AppError{exitCode: 1, msg: err.Error()}
 	}
+	a.lock = lock
+	defer func() {
+		if uErr := a.lock.Unlock(); uErr != nil {
+			logging.Infof("Warning: unable to release batch lock: %s", uErr)
+		}
+	}()
 
-	// Save report.
+	// Load an existing batch state for resume, otherwise create a fresh one.
+	if batch.HasState(outDirPath) {
+		state, lErr := batch.Load(outDirPath)
+		if lErr != nil {
+			return &AppError{exitCode: 1, msg: lErr.Error()}
+		}
+		state.Reconcile(a.now(), toEntryCommands(plan.Commands))
+		a.state = state
+		logging.Infof("Resuming batch in %s: %d entr(ies), %d still pending",
+			outDirPath, len(state.Entries), len(state.PendingEntries()))
+	} else {
+		if err = plan.EnsureOutDir(); err != nil {
+			return &AppError{exitCode: 1, msg: err.Error()}
+		}
+		a.state = batch.New(a.flPlan, outDirPath, a.now(), toEntryCommands(plan.Commands))
+		if err = a.state.Save(); err != nil {
+			return &AppError{exitCode: 1, msg: err.Error()}
+		}
+	}
+
+	// Run encode + metric stages. Failures of individual entries are
+	// recorded in the state and do not abort the whole batch.
+	runErr := a.execute()
+
+	// The report always covers the full batch, including failed entries.
 	if err = a.saveReport(); err != nil {
 		return &AppError{exitCode: 1, msg: err.Error()}
 	}
 
-	// Run analysis stage.
+	// Run analysis stage for the entries that completed.
 	if err = a.analyse(); err != nil {
 		return &AppError{exitCode: 1, msg: err.Error()}
 	}
 
+	if runErr != nil {
+		return &AppError{exitCode: 1, msg: runErr.Error()}
+	}
+
 	logging.Info("Done")
 	return nil
+}
+
+// toEntryCommands maps the plan's executable encoder commands onto batch
+// entry commands.
+func toEntryCommands(cmds []encoding.EncoderCmd) []batch.EntryCommand {
+	out := make([]batch.EntryCommand, 0, len(cmds))
+	for _, c := range cmds {
+		out = append(out, batch.EntryCommand{
+			Name:           c.Name,
+			SourceFile:     c.SourceFile,
+			CompressedFile: c.CompressedFile,
+			OutputFile:     c.OutputFile,
+			LogFile:        c.LogFile,
+			Cmd:            c.Cmd,
+		})
+	}
+	return out
 }

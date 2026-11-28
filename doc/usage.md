@@ -174,10 +174,51 @@ out/
 └── report.json
 ```
 
-Compressed clips `*.mp4` along with encoder generated log output `*.out` and libvmaf log
-output `*.json` are saved into `out/` directory as specified by `-out-dir` commandline
-flag. Encoding run result is saved to `report.json`. Also, for each compressed file there
-is a subdirectory containing VQM plots `*.png` files.
+Compressed clips `*.mp4` along with encoder log output `*.out` and libvmaf log
+output `*.json` are saved into `out/` directory as specified by `-out-dir`
+commandline flag. For each compressed file there is also a subdirectory
+containing VQM plots `*.png` files.
+
+### Resumable batches and the batch state
+
+A single `ease run` invocation is a **resumable batch**. The tool keeps its
+bookkeeping in the `out/.ease/` directory:
+
+- `out/.ease/batch_state.json` records, for every "source file x encoding
+  scheme" entry, its encoding artifacts (`*.mp4`, `*.out`), its metric result
+  file (`*_vqm.json`) and its lifecycle status (`pending`, `encoding`,
+  `measuring`, `completed` or `failed`). The document is written atomically
+  (temp file + rename) and updated around every stage transition.
+- `out/.ease/batch.lock` is an advisory, cross-process exclusive lock held for
+  the whole run.
+
+The safety rule for the output directory is unchanged for foreign data: a
+non-empty directory without an ease batch state is still rejected. When the
+directory instead contains a batch state written by this tool, re-running the
+same command **resumes** the batch:
+
+- entries already `completed` are neither re-encoded nor re-measured;
+- entries that are `failed`, `pending`, or were interrupted while `encoding`
+  or `measuring` are (re)executed. A process killed mid-stage can never leave
+  an entry marked `completed`, so interrupted work is always redone;
+- entries no longer present in the plan are dropped from the state (artifacts
+  already on disk are left untouched), while new plan entries are added as
+  pending.
+
+A failure of one entry no longer aborts the whole batch. The run continues
+with the remaining entries, ends with a non-zero exit code if anything failed,
+and the CSV report always covers every entry of the batch. Failed rows carry
+an explicit `Status=failed` column (with the reason in `Error`) and leave all
+metric cells empty, so a missing metric is never written as `0` and cannot
+pollute statistics. When every entry succeeds the report keeps its original
+columns unchanged.
+
+Two `ease run` processes started against the same output directory are
+serialized: the first acquires the batch lock and proceeds, while the second
+fails fast with a non-zero exit code and an "already working on batch"
+message before encoding anything, leaving the first process's state and
+products untouched. The lock is released automatically when the process exits
+(including on crashes), so a stale unlocked lock file never blocks a new run.
 
 ## Other subcommands
 

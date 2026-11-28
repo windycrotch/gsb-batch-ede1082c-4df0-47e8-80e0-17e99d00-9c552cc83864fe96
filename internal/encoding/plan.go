@@ -260,6 +260,15 @@ func (s *Plan) Run() (PlanResult, error) {
 	return result, runError
 }
 
+// EnsureOutDir creates the plan output directory when it does not exist yet.
+//
+// Resumable batch runs create the output directory (and batch state) before
+// executing individual commands, so per-command runs rely on it already
+// existing instead of having the plan create it lazily.
+func (s *Plan) EnsureOutDir() error {
+	return s.ensureOutDir()
+}
+
 // ensureOutDir will create output directory if it does not exist.
 func (s *Plan) ensureOutDir() error {
 	if s.outDirCreated {
