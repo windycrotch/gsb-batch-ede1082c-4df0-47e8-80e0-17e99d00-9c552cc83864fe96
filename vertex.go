@@ -146,13 +146,30 @@ func (vs *VertexSlice) Draw() {
 }
 
 // Begin binds the underlying vertex array. Calling this method is necessary before using the VertexSlice.
+//
+// Begins nest strictly LIFO: the bindings present before each Begin are
+// restored by the matching End.
 func (vs *VertexSlice) Begin() {
 	vs.va.begin()
 }
 
 // End unbinds the underlying vertex array. Call this method when you're done with VertexSlice.
+// Calling End without a matching Begin (or after a Reset) is a safe no-op.
 func (vs *VertexSlice) End() {
 	vs.va.end()
+}
+
+// Reset pops every Begin layer still open on this VertexSlice and restores the
+// vertex array and array buffer bindings that were in place before the
+// outermost Begin.
+//
+// It is the uniform recovery action for failure paths (panic or early return
+// between Begin and End): one deferred Reset leaves the vertex binding state
+// exactly as it was before the VertexSlice was entered. Calling it on a
+// VertexSlice that was never Begun (or whose layers were already ended) is a
+// safe no-op.
+func (vs *VertexSlice) Reset() {
+	vs.va.reset()
 }
 
 type vertexArray struct {
@@ -173,16 +190,10 @@ func newVertexArray(shader *Shader, cap int) *vertexArray {
 
 	va := &vertexArray{
 		vao: binder{
-			restoreLoc: gl.VERTEX_ARRAY_BINDING,
-			bindFunc: func(obj uint32) {
-				gl.BindVertexArray(obj)
-			},
+			target: TargetVertexArray,
 		},
 		vbo: binder{
-			restoreLoc: gl.ARRAY_BUFFER_BINDING,
-			bindFunc: func(obj uint32) {
-				gl.BindBuffer(gl.ARRAY_BUFFER, obj)
-			},
+			target: TargetArrayBuffer,
 		},
 		cap:    cap,
 		format: shader.VertexFormat(),
@@ -247,6 +258,12 @@ func newVertexArray(shader *Shader, cap int) *vertexArray {
 
 func (va *vertexArray) delete() {
 	mainthread.CallNonBlock(func() {
+		// Detach both object names from the binding state machine before
+		// deleting them: saved references in other binders are rewritten to
+		// the unbound state and currently bound objects are unbound, so no
+		// later End can restore a deleted VAO or VBO.
+		va.vao.prepareDelete()
+		va.vbo.prepareDelete()
 		gl.DeleteVertexArrays(1, &va.vao.obj)
 		gl.DeleteBuffers(1, &va.vbo.obj)
 	})
@@ -258,8 +275,18 @@ func (va *vertexArray) begin() {
 }
 
 func (va *vertexArray) end() {
+	// Restore in reverse order of Begin so each target returns to the binding
+	// saved by its matching Begin.
 	va.vbo.restore()
 	va.vao.restore()
+}
+
+// reset closes every open begin layer on both underlying binders and restores
+// the VAO and VBO bindings present before the outermost begin. It is safe to
+// call without a preceding begin.
+func (va *vertexArray) reset() {
+	va.vbo.reset()
+	va.vao.reset()
 }
 
 func (va *vertexArray) draw(i, j int) {

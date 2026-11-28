@@ -20,10 +20,7 @@ type Texture struct {
 func NewTexture(width, height int, smooth bool, pixels []uint8) *Texture {
 	tex := &Texture{
 		tex: binder{
-			restoreLoc: gl.TEXTURE_BINDING_2D,
-			bindFunc: func(obj uint32) {
-				gl.BindTexture(gl.TEXTURE_2D, obj)
-			},
+			target: TargetTexture2D,
 		},
 		width:  width,
 		height: height,
@@ -61,6 +58,11 @@ func NewTexture(width, height int, smooth bool, pixels []uint8) *Texture {
 
 func (t *Texture) delete() {
 	mainthread.CallNonBlock(func() {
+		// Detach from the binding state machine before deleting: any saved
+		// reference to this texture in another binder's stack is rewritten to
+		// the unbound state and a currently bound texture is unbound, so no
+		// later End can restore a deleted texture.
+		t.tex.prepareDelete()
 		gl.DeleteTextures(1, &t.tex.obj)
 	})
 }
@@ -138,11 +140,26 @@ func (t *Texture) Smooth() bool {
 }
 
 // Begin binds the Texture. This is necessary before using the Texture.
+//
+// Begins nest strictly LIFO: the binding present before each Begin is restored
+// by the matching End.
 func (t *Texture) Begin() {
 	t.tex.bind()
 }
 
-// End unbinds the Texture and restores the previous one.
+// End unbinds the Texture and restores the binding saved by the matching Begin.
+// Calling End without a matching Begin (or after a Reset) is a safe no-op.
 func (t *Texture) End() {
 	t.tex.restore()
+}
+
+// Reset pops every Begin layer still open on this Texture and restores the
+// texture binding that was in place before the outermost Begin.
+//
+// It is the uniform recovery action for failure paths (panic or early return
+// between Begin and End): one deferred Reset leaves the texture state exactly
+// as it was before the Texture was entered. Calling it on a Texture that was
+// never Begun (or whose layers were already ended) is a safe no-op.
+func (t *Texture) Reset() {
+	t.tex.reset()
 }

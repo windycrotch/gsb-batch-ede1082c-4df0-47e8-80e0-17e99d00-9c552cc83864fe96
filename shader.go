@@ -25,10 +25,7 @@ type Shader struct {
 func NewShader(vertexFmt, uniformFmt AttrFormat, vertexShader, fragmentShader string) (*Shader, error) {
 	shader := &Shader{
 		program: binder{
-			restoreLoc: gl.CURRENT_PROGRAM,
-			bindFunc: func(obj uint32) {
-				gl.UseProgram(obj)
-			},
+			target: TargetCurrentProgram,
 		},
 		vertexFmt:  vertexFmt,
 		uniformFmt: uniformFmt,
@@ -115,6 +112,12 @@ func NewShader(vertexFmt, uniformFmt AttrFormat, vertexShader, fragmentShader st
 
 func (s *Shader) delete() {
 	mainthread.CallNonBlock(func() {
+		// Detach from the binding state machine first: this rewrites any
+		// references to the dying program in other binders' stacks to the
+		// unbound state and unbinds the target if the program is current, so
+		// that the DeleteProgram call below can never leave a dangling
+		// binding behind.
+		s.program.prepareDelete()
 		gl.DeleteProgram(s.program.obj)
 	})
 }
@@ -214,11 +217,28 @@ func (s *Shader) SetUniformAttr(uniform int, value interface{}) (ok bool) {
 }
 
 // Begin binds the Shader program. This is necessary before using the Shader.
+//
+// Begins nest strictly LIFO: the binding present before each Begin is restored
+// by the matching End.
 func (s *Shader) Begin() {
 	s.program.bind()
 }
 
-// End unbinds the Shader program and restores the previous one.
+// End unbinds the Shader program and restores the binding saved by the matching
+// Begin. Calling End without a matching Begin (or after a Reset) is a safe
+// no-op.
 func (s *Shader) End() {
 	s.program.restore()
+}
+
+// Reset pops every Begin layer still open on this Shader and restores the
+// program binding that was in place before the outermost Begin.
+//
+// It is the uniform recovery action for failure paths: if drawing code panics
+// or returns early between Begin and End, a single deferred Reset leaves the
+// program state exactly as it was before the Shader was entered. Calling it on
+// a Shader that was never Begun (or whose layers were already ended) is a safe
+// no-op.
+func (s *Shader) Reset() {
+	s.program.reset()
 }
