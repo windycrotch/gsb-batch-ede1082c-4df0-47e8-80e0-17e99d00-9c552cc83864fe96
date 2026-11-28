@@ -159,7 +159,12 @@ func (p *Proxy) Header(name string) string {
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.playlists = nil
+	sessions := p.sessions
+	p.sessions = nil
 	p.mu.Unlock()
+	for _, s := range sessions {
+		s.close()
+	}
 	if p.srv == nil {
 		return nil
 	}
@@ -256,12 +261,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var sessHeaders map[string]string
 	if sid != "" {
 		sess, found := p.session(sid)
-		if !found {
+		if !found || !sess.active() {
 			http.NotFound(w, r)
 			return
 		}
 		_, sessHeaders = sess.snapshot()
-		reqCtx = context.WithValue(reqCtx, sessionHeadersKey{}, sessHeaders)
+		bound, release := sess.bind(reqCtx)
+		defer release()
+		w = sessionWriter{ResponseWriter: w, sess: sess}
+		reqCtx = context.WithValue(bound, sessionHeadersKey{}, sessHeaders)
 	}
 	cacheKey := "u:" + sid + "|" + target
 	if r.Method == http.MethodGet {

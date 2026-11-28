@@ -18,10 +18,14 @@ const (
 	prefetchWindow    = 6       // max in-flight/buffered chunks (~6 MiB cap per stream)
 )
 
+// errChunkIncomplete marks an upstream range read that did not deliver the
+// exact requested span, so the whole response fails instead of leaving a hole.
+var errChunkIncomplete = errors.New("proxy: upstream range chunk was incomplete")
+
 // servePrefetch accelerates large non-HLS range streams (such as cloud-drive 4K MP4/MKV
 // files throttled per connection) using bounded concurrent range reads.
 // Returns true if the response was completely handled; false falls back to direct proxy.
-func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *proxySession, target string, headers map[string]string) bool {
+func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *proxySession, ctx context.Context, target string, headers map[string]string) bool {
 	reqStart, reqEnd, hasRange, ok := parseSingleByteRange(r.Header.Get("Range"))
 	if !ok {
 		return false
@@ -38,42 +42,17 @@ func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *prox
 	if reqEnd >= 0 && reqEnd < firstEnd {
 		firstEnd = reqEnd
 	}
-	firstRange := fmt.Sprintf("bytes=%d-%d", reqStart, firstEnd)
-	resp, err := p.doSessionRequest(r.Context(), http.MethodGet, target, headers, firstRange, false)
+	first, err := p.fetchRange(ctx, sess, target, headers, reqStart, firstEnd, 0)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return true
+		// Nothing has been committed yet. A removed session falls back so the
+		// caller reports 404; any other failure fails open to the direct proxy
+		// path, which has its own refresh handling.
+		if !sess.active() {
+			return false
 		}
-		return false
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		if newURL, newHdr, refreshed := sess.tryRefresh(r.Context()); refreshed {
-			httpx.DrainAndClose(resp.Body)
-			target, headers = newURL, newHdr
-			resp, err = p.doSessionRequest(r.Context(), http.MethodGet, target, headers, firstRange, false)
-			if err != nil {
-				return errors.Is(err, context.Canceled)
-			}
-		}
-	}
-	if resp.StatusCode != http.StatusPartialContent {
-		httpx.DrainAndClose(resp.Body)
-		return false
-	}
-	_, actualEnd, total, validCR := parseContentRange(resp.Header.Get("Content-Range"))
-	if !validCR || total <= 0 {
-		httpx.DrainAndClose(resp.Body)
-		return false
-	}
-
-	// Read first chunk completely before committing headers so errors can still fall back cleanly.
-	firstData, _, err := httpx.ReadLimit(resp.Body, firstEnd-reqStart+1, prefetchChunkSize)
-	ct := resp.Header.Get("Content-Type")
-	httpx.DrainAndClose(resp.Body)
-	if err != nil {
 		return errors.Is(err, context.Canceled)
 	}
-
+	total := first.total
 	finalEnd := total - 1
 	if reqEnd >= 0 && reqEnd < finalEnd {
 		finalEnd = reqEnd
@@ -82,7 +61,7 @@ func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *prox
 		return false
 	}
 
-	if ct != "" {
+	if ct := first.contentType; ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -94,16 +73,19 @@ func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *prox
 		w.WriteHeader(http.StatusOK)
 	}
 
-	if _, err := w.Write(firstData); err != nil {
+	if _, err := w.Write(first.data); err != nil {
 		return true
 	}
-	nextOffset := actualEnd + 1
+	if !sess.active() {
+		return true
+	}
+	nextOffset := first.end + 1
 	if nextOffset > finalEnd {
 		return true
 	}
 
 	// Stream remaining chunks with a bounded sliding window of concurrent workers.
-	streamCtx, cancel := context.WithCancel(r.Context())
+	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	type chunkRange struct {
@@ -128,8 +110,11 @@ func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *prox
 			defer wg.Done()
 			for job := range jobs {
 				curTarget, curHeaders := sess.snapshot()
-				data, fetchErr := p.fetchChunk(streamCtx, sess, curTarget, curHeaders, job.r.start, job.r.end)
-				job.slot.data, job.slot.err = data, fetchErr
+				res, fetchErr := p.fetchRange(streamCtx, sess, curTarget, curHeaders, job.r.start, job.r.end, total)
+				if fetchErr == nil {
+					job.slot.data = res.data
+				}
+				job.slot.err = fetchErr
 				close(job.slot.done)
 				if fetchErr != nil {
 					cancel()
@@ -176,6 +161,11 @@ func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *prox
 			wg.Wait()
 			return true
 		}
+		if !sess.active() {
+			cancel()
+			wg.Wait()
+			return true
+		}
 		if len(slot.data) > 0 {
 			if _, err := w.Write(slot.data); err != nil {
 				cancel()
@@ -188,34 +178,74 @@ func (p *Proxy) servePrefetch(w http.ResponseWriter, r *http.Request, sess *prox
 	return true
 }
 
-func (p *Proxy) fetchChunk(ctx context.Context, sess *proxySession, target string, headers map[string]string, start, end int64) ([]byte, error) {
+type fetchedRange struct {
+	data        []byte
+	end         int64
+	total       int64
+	contentType string
+}
+
+// fetchRange reads exactly [start,end] from upstream. It coalesces an address
+// refresh across concurrent chunk failures, validates that the server honored
+// the requested span, and fails (never pads) when bytes are missing. knownTotal
+// is the size already committed to the player; a chunk reporting a different
+// size comes from a different object and is rejected rather than spliced in.
+func (p *Proxy) fetchRange(ctx context.Context, sess *proxySession, target string, headers map[string]string, start, end, knownTotal int64) (fetchedRange, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return fetchedRange{}, err
 	}
 	rng := fmt.Sprintf("bytes=%d-%d", start, end)
 	resp, err := p.doSessionRequest(ctx, http.MethodGet, target, headers, rng, false)
 	if err != nil {
-		return nil, err
+		return fetchedRange{}, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		if newURL, newHdr, refreshed := sess.tryRefresh(ctx); refreshed {
-			httpx.DrainAndClose(resp.Body)
-			resp, err = p.doSessionRequest(ctx, http.MethodGet, newURL, newHdr, rng, false)
-			if err != nil {
-				return nil, err
-			}
+	if isAuthStatus(resp.StatusCode) {
+		status := resp.StatusCode
+		httpx.DrainAndClose(resp.Body)
+		newURL, newHdr, refreshed := sess.tryRefresh(ctx, target)
+		if !refreshed {
+			return fetchedRange{}, fmt.Errorf("upstream chunk HTTP %d and address refresh failed", status)
+		}
+		target, headers = newURL, newHdr
+		if err := ctx.Err(); err != nil {
+			return fetchedRange{}, err
+		}
+		resp, err = p.doSessionRequest(ctx, http.MethodGet, target, headers, rng, false)
+		if err != nil {
+			return fetchedRange{}, err
 		}
 	}
 	defer httpx.DrainAndClose(resp.Body)
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream chunk HTTP %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusPartialContent {
+		return fetchedRange{}, fmt.Errorf("upstream chunk HTTP %d", resp.StatusCode)
 	}
-	expected := end - start + 1
-	data, _, err := httpx.ReadLimit(resp.Body, expected, expected)
+	crStart, crEnd, total, valid := parseContentRange(resp.Header.Get("Content-Range"))
+	// A server may clamp an end beyond the object to the last byte; accept
+	// that, but reject any span that starts elsewhere or stops short.
+	clampedEnd := end
+	if clampedEnd > total-1 {
+		clampedEnd = total - 1
+	}
+	if !valid || crStart != start || crEnd != clampedEnd {
+		return fetchedRange{}, fmt.Errorf("upstream chunk content-range %q does not match bytes=%d-%d", resp.Header.Get("Content-Range"), start, end)
+	}
+	if knownTotal > 0 && total != knownTotal {
+		return fetchedRange{}, fmt.Errorf("upstream chunk total %d does not match stream size %d", total, knownTotal)
+	}
+	expected := crEnd - start + 1
+	data, exceeded, err := httpx.ReadLimit(resp.Body, expected, expected)
 	if err != nil {
-		return nil, err
+		return fetchedRange{}, err
 	}
-	return data, nil
+	if exceeded || int64(len(data)) != expected {
+		return fetchedRange{}, errChunkIncomplete
+	}
+	return fetchedRange{
+		data:        data,
+		end:         crEnd,
+		total:       total,
+		contentType: resp.Header.Get("Content-Type"),
+	}, nil
 }
 
 // parseSingleByteRange parses an HTTP Range header like "bytes=0-" or "bytes=100-200".

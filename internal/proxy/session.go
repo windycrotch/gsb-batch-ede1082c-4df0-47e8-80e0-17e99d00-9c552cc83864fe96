@@ -12,10 +12,27 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/arixbit/xiaomu-desktop/internal/httpx"
 )
+
+const (
+	// refreshTimeout bounds one address refresh so a stuck callback cannot
+	// block every waiting segment request.
+	refreshTimeout = 15 * time.Second
+)
+
+// refreshCooldown keeps an upstream that rejects even the freshly issued
+// address from triggering a new refresh on every segment; requests fail
+// explicitly during the cooldown and a later retry refreshes again. It is a
+// variable so tests can shorten it.
+var refreshCooldown = 2 * time.Second
+
+// errSessionRemoved makes a removed playback session fail its remaining body
+// writes instead of feeding stale bytes to a player that already switched away.
+var errSessionRemoved = errors.New("proxy: playback session removed")
 
 // SessionConfig configures an isolated loopback stream endpoint (/s/<id>/<filename>)
 // with its own headers, optional range-prefetch acceleration and URL refresh callback.
@@ -29,14 +46,39 @@ type SessionConfig struct {
 
 type sessionHeadersKey struct{}
 
+// refreshCall is one in-flight address refresh shared by every request of the
+// session that hits an auth failure at the same time. Its fields are written
+// once before done is closed, so waiters read them without holding the lock.
+type refreshCall struct {
+	done    chan struct{}
+	ok      bool
+	target  string
+	headers map[string]string
+}
+
 type proxySession struct {
-	mu            sync.RWMutex
-	targetURL     string
-	headers       map[string]string
-	filename      string
-	prefetch      bool
-	refresh       func(ctx context.Context) (string, map[string]string, error)
-	lastRefreshed time.Time
+	mu        sync.RWMutex
+	targetURL string
+	headers   map[string]string
+	filename  string
+	prefetch  bool
+	refresh   func(ctx context.Context) (string, map[string]string, error)
+
+	// onRefresh runs after a successful address refresh, outside mu, so the
+	// cached playlists of this session are dropped before the next request can
+	// read them.
+	onRefresh func()
+
+	// refreshing is the refresh call currently in flight, if any. Concurrent
+	// requests wait on it instead of hitting the refresh callback again.
+	refreshing *refreshCall
+	// lastRefreshAttempt throttles repeated refreshes while upstream keeps
+	// rejecting, so a fresh address that is still refused fails fast.
+	lastRefreshAttempt time.Time
+
+	ctx     context.Context
+	cancel  context.CancelFunc
+	removed atomic.Bool
 }
 
 // RegisterSession mounts a dedicated local route that keeps its own headers and
@@ -54,6 +96,13 @@ func (p *Proxy) RegisterSession(cfg SessionConfig) (id, localURL string) {
 		prefetch:  cfg.Prefetch,
 		refresh:   cfg.Refresh,
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.onRefresh = func() {
+		p.mu.Lock()
+		p.invalidatePlaylistsLocked("s:" + id + "|")
+		p.invalidatePlaylistsLocked("u:" + id + "|")
+		p.mu.Unlock()
+	}
 	p.mu.Lock()
 	if p.sessions == nil {
 		p.sessions = map[string]*proxySession{}
@@ -63,16 +112,26 @@ func (p *Proxy) RegisterSession(cfg SessionConfig) (id, localURL string) {
 	return id, p.base + "/s/" + id + "/" + url.PathEscape(name)
 }
 
-// RemoveSession unmounts a registered session.
+// RemoveSession unmounts a registered session and stops everything it still
+// has in flight upstream.
 func (p *Proxy) RemoveSession(id string) {
 	if id == "" {
 		return
 	}
 	p.mu.Lock()
+	s := p.sessions[id]
 	delete(p.sessions, id)
 	p.invalidatePlaylistsLocked("s:" + id + "|")
 	p.invalidatePlaylistsLocked("u:" + id + "|")
 	p.mu.Unlock()
+	if s != nil {
+		s.close()
+	}
+}
+
+func (s *proxySession) close() {
+	s.removed.Store(true)
+	s.cancel()
 }
 
 func (p *Proxy) session(id string) (*proxySession, bool) {
@@ -82,38 +141,135 @@ func (p *Proxy) session(id string) (*proxySession, bool) {
 	return s, ok
 }
 
+func (s *proxySession) active() bool {
+	return !s.removed.Load()
+}
+
+// snapshot returns the URL and headers as one consistent pair. A refresh
+// replaces both under the same write lock, so no request can observe a new
+// address combined with the headers of the old one.
 func (s *proxySession) snapshot() (target string, headers map[string]string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.targetURL, clone(s.headers)
 }
 
-func (s *proxySession) tryRefresh(ctx context.Context) (string, map[string]string, bool) {
-	if s.refresh == nil {
+// bind derives a request context that is also canceled when the session is
+// removed, so in-flight upstream reads stop as soon as playback switches away.
+func (s *proxySession) bind(ctx context.Context) (context.Context, func()) {
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.ctx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
+// sessionWriter refuses body bytes once the session has been removed, so data
+// that was already fetched is never handed to an invalidated playback.
+type sessionWriter struct {
+	http.ResponseWriter
+	sess *proxySession
+}
+
+func (w sessionWriter) Write(b []byte) (int, error) {
+	if !w.sess.active() {
+		return 0, errSessionRemoved
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w sessionWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func isAuthStatus(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
+}
+
+// tryRefresh replaces the session address and headers after upstream rejects
+// staleTarget with 401/403. Requests that were sent with an address another
+// request already replaced reuse the new pair without refreshing again, and a
+// refresh already in flight is shared by every concurrent caller.
+func (s *proxySession) tryRefresh(ctx context.Context, staleTarget string) (string, map[string]string, bool) {
+	if s.refresh == nil || !s.active() {
 		return "", nil, false
 	}
 	s.mu.Lock()
-	// Coalesce/rate-limit refreshes so concurrent range probes do not hammer upstream.
-	if time.Since(s.lastRefreshed) < 5*time.Second {
-		t, h := s.targetURL, clone(s.headers)
+	if !s.active() {
+		s.mu.Unlock()
+		return "", nil, false
+	}
+	if cur := s.targetURL; cur != staleTarget {
+		t, h := cur, clone(s.headers)
 		s.mu.Unlock()
 		return t, h, true
 	}
-	s.mu.Unlock()
-
-	newURL, newHeaders, err := s.refresh(ctx)
-	if err != nil || strings.TrimSpace(newURL) == "" {
+	if call := s.refreshing; call != nil {
+		s.mu.Unlock()
+		return s.waitRefresh(ctx, call)
+	}
+	if !s.lastRefreshAttempt.IsZero() && time.Since(s.lastRefreshAttempt) < refreshCooldown {
+		// Upstream keeps rejecting even after a refresh; fail this request
+		// explicitly instead of issuing another refresh per segment.
+		s.mu.Unlock()
 		return "", nil, false
 	}
-	s.mu.Lock()
-	s.targetURL = strings.TrimSpace(newURL)
-	if newHeaders != nil {
-		s.headers = clone(newHeaders)
-	}
-	s.lastRefreshed = time.Now()
-	t, h := s.targetURL, clone(s.headers)
+	call := &refreshCall{done: make(chan struct{})}
+	s.refreshing = call
+	refresh := s.refresh
 	s.mu.Unlock()
-	return t, h, true
+
+	// Run the callback on the session lifetime, not on the first caller's
+	// request, so one canceled segment never fails the refresh for everyone.
+	// The starter waits on the result like every other caller, so a player
+	// that disconnects mid-refresh does not leak a blocked goroutine.
+	go s.runRefresh(call, refresh)
+	return s.waitRefresh(ctx, call)
+}
+
+// waitRefresh blocks until the shared refresh call settles or this caller's
+// request (or the whole session) goes away.
+func (s *proxySession) waitRefresh(ctx context.Context, call *refreshCall) (string, map[string]string, bool) {
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return "", nil, false
+	case <-s.ctx.Done():
+		return "", nil, false
+	}
+	if !call.ok {
+		return "", nil, false
+	}
+	return call.target, clone(call.headers), true
+}
+
+func (s *proxySession) runRefresh(call *refreshCall, refresh func(context.Context) (string, map[string]string, error)) {
+	refreshCtx, cancelRefresh := context.WithTimeout(s.ctx, refreshTimeout)
+	newURL, newHeaders, err := refresh(refreshCtx)
+	cancelRefresh()
+
+	s.mu.Lock()
+	ok := err == nil && strings.TrimSpace(newURL) != ""
+	if ok {
+		s.targetURL = strings.TrimSpace(newURL)
+		if newHeaders != nil {
+			s.headers = clone(newHeaders)
+		}
+		call.target = s.targetURL
+		call.headers = clone(s.headers)
+	}
+	call.ok = ok
+	s.refreshing = nil
+	// The cooldown runs from the end of the attempt, so a slow refresh does
+	// not let the next rejected segment start a second one immediately.
+	s.lastRefreshAttempt = time.Now()
+	s.mu.Unlock()
+
+	if ok && s.onRefresh != nil {
+		// Drop this session's cached playlists before any waiter is released,
+		// so no request can still be handed the old segment addresses.
+		s.onRefresh()
+	}
+	close(call.done)
 }
 
 func (p *Proxy) serveSession(w http.ResponseWriter, r *http.Request) {
@@ -129,10 +285,13 @@ func (p *Proxy) serveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess, found := p.session(id)
-	if !found {
+	if !found || !sess.active() {
 		http.NotFound(w, r)
 		return
 	}
+	ctx, release := sess.bind(r.Context())
+	defer release()
+	w = sessionWriter{ResponseWriter: w, sess: sess}
 
 	target, headers := sess.snapshot()
 	isSub := tail == "sub"
@@ -162,27 +321,43 @@ func (p *Proxy) serveSession(w http.ResponseWriter, r *http.Request) {
 
 	isHLSPath := playlist("", u.Path) || playlist("", sess.filename)
 	if r.Method == http.MethodGet && sess.prefetch && !isSub && !isHLSPath && !isPreview {
-		if p.servePrefetch(w, r, sess, target, headers) {
+		if p.servePrefetch(w, r, sess, ctx, target, headers) {
 			return
 		}
+		// Prefetch may have refreshed the address before falling back; the
+		// direct path must use whatever pair the session holds now.
+		if !sess.active() {
+			http.NotFound(w, r)
+			return
+		}
+		target, headers = sess.snapshot()
 	}
 
-	resp, err := p.doSessionRequestWithTimeout(r.Context(), r.Method, target, headers, r.Header.Get("Range"), isHLSPath, reqLimit)
+	resp, err := p.doSessionRequestWithTimeout(ctx, r.Method, target, headers, r.Header.Get("Range"), isHLSPath, reqLimit)
 	if err != nil {
+		if !sess.active() {
+			http.NotFound(w, r)
+			return
+		}
 		if errors.Is(err, context.Canceled) {
 			return
 		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	if !isSub && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-		if newURL, newHdr, refreshed := sess.tryRefresh(r.Context()); refreshed {
-			p.mu.Lock()
-			p.invalidatePlaylistsLocked("s:" + id + "|")
-			p.mu.Unlock()
+	if !isSub && isAuthStatus(resp.StatusCode) {
+		if newURL, newHdr, refreshed := sess.tryRefresh(ctx, target); refreshed && sess.active() {
 			httpx.DrainAndClose(resp.Body)
-			resp, err = p.doSessionRequestWithTimeout(r.Context(), r.Method, newURL, newHdr, r.Header.Get("Range"), isHLSPath, reqLimit)
+			if !sess.active() {
+				http.NotFound(w, r)
+				return
+			}
+			resp, err = p.doSessionRequestWithTimeout(ctx, r.Method, newURL, newHdr, r.Header.Get("Range"), isHLSPath, reqLimit)
 			if err != nil {
+				if !sess.active() {
+					http.NotFound(w, r)
+					return
+				}
 				if errors.Is(err, context.Canceled) {
 					return
 				}
@@ -190,10 +365,19 @@ func (p *Proxy) serveSession(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			headers = newHdr
+			target = newURL
 			cacheKey = "s:" + id + "|" + newURL
+		} else if !sess.active() {
+			httpx.DrainAndClose(resp.Body)
+			http.NotFound(w, r)
+			return
 		}
 	}
 	defer httpx.DrainAndClose(resp.Body)
+	if !sess.active() {
+		http.NotFound(w, r)
+		return
+	}
 
 	base := u
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -214,7 +398,7 @@ func (p *Proxy) serveSession(w http.ResponseWriter, r *http.Request) {
 		return p.base + "/s/" + id + "/sub?url=" + url.QueryEscape(raw)
 	}
 	if playlist(resp.Header.Get("Content-Type"), base.Path) {
-		p.writeSessionPlaylist(w, resp, base.String(), cacheKey, headers, wrapSub, r.Context(), reqLimit)
+		p.writeSessionPlaylist(w, resp, base.String(), cacheKey, headers, wrapSub, ctx, reqLimit)
 		return
 	}
 	buf := make([]byte, 64)
@@ -225,7 +409,7 @@ func (p *Proxy) serveSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if n > 0 && bytes.HasPrefix(bytes.TrimSpace(buf[:n]), []byte("#EXTM3U")) {
 		if resp.StatusCode == http.StatusPartialContent {
-			p.writeSessionPlaylist(w, resp, base.String(), cacheKey, headers, wrapSub, r.Context(), reqLimit)
+			p.writeSessionPlaylist(w, resp, base.String(), cacheKey, headers, wrapSub, ctx, reqLimit)
 			return
 		}
 		restBody, _, err := httpx.ReadLimit(resp.Body, resp.ContentLength, playlistLimit)
