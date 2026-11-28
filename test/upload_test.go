@@ -178,7 +178,6 @@ func TestMain(m *testing.M) {
 }
 
 func TestRateLimit(t *testing.T) {
-
 	runTimeWant := 2
 
 	rateLimit := int(fileSize / 125 / int64(runTimeWant))
@@ -210,6 +209,76 @@ func TestRateLimit(t *testing.T) {
 		t.Fatalf("run time took longer/shorter than expected: %s", runTimeGot)
 	}
 
+}
+
+func TestCancelThenRetryResetsProgress(t *testing.T) {
+	quietConfig := config
+	quietConfig.Quiet = true
+
+	// Slow enough that the upload is still in flight when we cancel. Wrap the
+	// underlying mock transport (the package-level `transport` variable).
+	base := transport
+	limited, err := limiter.NewLimitTransport(base, limiter.LimitRange{}, fileSize, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	firstReader := &mockReader{fileSize: fileSize}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- yt.Run(ctx, limited, quietConfig, firstReader)
+	}()
+
+	// Wait until the upload has made some progress, then cancel.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if limited.GetMonitorStatus().Bytes > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("upload never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancellation error from Run")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+
+	// Cancellation must not leave stale progress behind.
+	if st := limited.GetMonitorStatus(); st.Bytes != 0 || !st.Start.IsZero() {
+		t.Errorf("progress after cancel = %+v, want zero", st)
+	}
+	firstReader.Close()
+
+	// Retry: a fresh transport around the same backend simulates a new upload
+	// attempt (unlimited this time so the test is quick).
+	retryTransport, err := limiter.NewLimitTransport(base, limiter.LimitRange{}, fileSize, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryReader := &mockReader{fileSize: fileSize}
+	defer retryReader.Close()
+
+	if err := yt.Run(context.Background(), retryTransport, quietConfig, retryReader); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+
+	st := retryTransport.GetMonitorStatus()
+	if st.Bytes != fileSize {
+		t.Errorf("retry bytes = %d, want %d", st.Bytes, fileSize)
+	}
+	if st.Progress != "100.0%" {
+		t.Errorf("retry progress = %q, want 100.0%%", st.Progress)
+	}
 }
 
 func handleVideoPost(r *http.Request, l *slog.Logger) (*youtube.Video, error) {

@@ -17,8 +17,10 @@ package progress
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/porjo/youtubeuploader/internal/limiter"
@@ -29,7 +31,11 @@ type Progress struct {
 	interval  time.Duration
 	quiet     bool
 
+	mu    sync.Mutex
+	out   io.Writer
 	erase int
+	// done guards against emitting progress after the context is cancelled.
+	done bool
 }
 
 func NewProgress(transport *limiter.LimitTransport, interval time.Duration) (*Progress, error) {
@@ -39,6 +45,7 @@ func NewProgress(transport *limiter.LimitTransport, interval time.Duration) (*Pr
 
 	p := &Progress{
 		transport: transport,
+		out:       os.Stdout,
 	}
 
 	if interval == 0 {
@@ -48,6 +55,14 @@ func NewProgress(transport *limiter.LimitTransport, interval time.Duration) (*Pr
 	}
 
 	return p, nil
+}
+
+// SetOutput overrides where progress is written (defaults to os.Stdout). It is
+// intended for tests.
+func (p *Progress) SetOutput(w io.Writer) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.out = w
 }
 
 func (p *Progress) Run(ctx context.Context, signalChan chan os.Signal) {
@@ -73,35 +88,67 @@ func (p *Progress) Run(ctx context.Context, signalChan chan os.Signal) {
 			// output on demand
 			p.Output()
 		case <-ctx.Done():
+			p.mu.Lock()
+			p.done = true
+			// Erase the last progress line so a cancelled upload does not leave
+			// stale byte counts on screen.
+			if !p.quiet && p.erase > 0 {
+				fmt.Fprintf(p.out, "\r%s\r", strings.Repeat(" ", p.erase))
+				p.erase = 0
+			}
+			p.mu.Unlock()
 			return
 		}
 	}
 }
 
+// Reset discards any line-erase bookkeeping so a subsequent upload starts with
+// a clean progress display. It does not touch the transport's state.
+func (p *Progress) Reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.erase = 0
+	p.done = false
+}
+
 func (p *Progress) Output() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.done {
+		return
+	}
 
 	if !p.transport.HasStarted() {
 		return
 	}
 
 	s := p.transport.GetMonitorStatus()
+
+	// A cancelled or not-yet-started upload must not leave a stale progress
+	// line behind.
+	if s.Start.IsZero() {
+		return
+	}
+
 	avgRate := float64(s.AvgRate)
 	elapsed := time.Since(s.Start).Round(time.Second)
+	timeRem := s.TimeRem.Round(time.Second)
 	var status string
 	if avgRate >= 125000 {
 		// Bytes/s -> Megabits/s = Bbps/125000
-		status = fmt.Sprintf("Progress: %6.2f Mbit/s (%5.2f MiB/s), %dk / %dk (%s) ETA %4s, Elapsed %s", avgRate/125000, avgRate/(1024*1024), s.Bytes/1024, s.TotalBytes/1024, s.Progress, s.TimeRem, elapsed)
+		status = fmt.Sprintf("Progress: %6.2f Mbit/s (%5.2f MiB/s), %dk / %dk (%s) ETA %4s, Elapsed %s", avgRate/125000, avgRate/(1024*1024), s.Bytes/1024, s.TotalBytes/1024, s.Progress, timeRem, elapsed)
 	} else {
 		// Bytes/s -> Kilobits/s = Bbps/125
-		status = fmt.Sprintf("Progress: %6.f Kbit/s (%5.f KiB/s), %dk / %dk (%s) ETA %4s, Elapsed %s", avgRate/125, avgRate/1024, s.Bytes/1024, s.TotalBytes/1024, s.Progress, s.TimeRem, elapsed)
+		status = fmt.Sprintf("Progress: %6.f Kbit/s (%5.f KiB/s), %dk / %dk (%s) ETA %4s, Elapsed %s", avgRate/125, avgRate/1024, s.Bytes/1024, s.TotalBytes/1024, s.Progress, timeRem, elapsed)
 	}
 
 	if p.quiet {
 		// Don't erase to start of line for on-demand status output
-		fmt.Printf("%s\n", status)
+		fmt.Fprintf(p.out, "%s\n", status)
 	} else {
 		// erase to start of line, then output status
-		fmt.Printf("\r%s\r%s", strings.Repeat(" ", p.erase), status)
+		fmt.Fprintf(p.out, "\r%s\r%s", strings.Repeat(" ", p.erase), status)
 		p.erase = len(status)
 	}
 }

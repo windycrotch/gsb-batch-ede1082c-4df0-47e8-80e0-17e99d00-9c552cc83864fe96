@@ -69,6 +69,12 @@ func Run(ctx context.Context, transport *limiter.LimitTransport, config Config, 
 		Transport: transport,
 	})
 
+	// Each call to Run is a distinct upload. Discard any progress and
+	// rate-limiter state left over from a previous (possibly cancelled) upload
+	// that shared this transport, so progress counts from zero and the token
+	// bucket is rebuilt.
+	transport.Reset()
+
 	var progressInterval time.Duration
 	if !config.Quiet {
 		progressInterval = time.Second
@@ -79,9 +85,14 @@ func Run(ctx context.Context, transport *limiter.LimitTransport, config Config, 
 		return err
 	}
 
+	// The progress reporter must stop when this Run returns, otherwise it
+	// would keep reading a transport that the next upload has reset.
+	progressCtx, stopProgress := context.WithCancel(ctx)
+	defer stopProgress()
+
 	signalChan := make(chan os.Signal, 1)
 	SetSignalNotify(signalChan)
-	go prog.Run(ctx, signalChan)
+	go prog.Run(progressCtx, signalChan)
 
 	client, err := BuildOAuthHTTPClient(
 		ctx,
@@ -114,6 +125,9 @@ func Run(ctx context.Context, transport *limiter.LimitTransport, config Config, 
 	option = googleapi.ChunkSize(config.Chunksize)
 
 	call := service.Videos.Insert([]string{"snippet", "status", "localizations", "recordingDetails", "paidProductPlacementDetails"}, uploadVideo)
+	// Bind the upload request to ctx so cancellation interrupts an in-flight
+	// upload (e.g. a read blocked waiting for rate-limiter tokens).
+	call = call.Context(ctx)
 	if config.SendFileName && config.Filename != "-" {
 		filetitle := filepath.Base(config.Filename)
 		slog.Debug("adding file name to request", "file", filetitle)
