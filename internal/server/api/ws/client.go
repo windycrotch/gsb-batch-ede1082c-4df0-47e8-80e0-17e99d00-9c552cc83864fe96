@@ -11,6 +11,9 @@ const (
 	pongWait       = 60 * time.Second
 	pingPeriod     = (pongWait * 9) / 10
 	maxMessageSize = 4096
+	// sendBuffer bounds how far a slow client can lag before it is treated as
+	// failed by the hub's broadcast path.
+	sendBuffer = 256
 )
 
 type Client struct {
@@ -24,7 +27,7 @@ type Client struct {
 
 func (c *Client) ReadPump() {
 	defer func() {
-		c.Hub.unregister <- c
+		c.Hub.retireClient(c)
 		c.Conn.Close()
 	}()
 
@@ -49,6 +52,11 @@ func (c *Client) WritePump() {
 	defer func() {
 		ticker.Stop()
 		c.Conn.Close()
+		// If the write pump exits first (write timeout, closed socket, or a
+		// closed Send channel from a reconnect/broadcast eviction), retire the
+		// client so its membership and position are cleaned up promptly rather
+		// than waiting for the read side. Duplicate retirements are ignored.
+		c.Hub.retireClient(c)
 	}()
 
 	for {
@@ -56,6 +64,8 @@ func (c *Client) WritePump() {
 		case message, ok := <-c.Send:
 			c.Conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if !ok {
+				// Hub closed the channel: politely send a close frame. The
+				// underlying socket may already be gone; ignore errors.
 				c.Conn.WriteMessage(websocket.CloseMessage, []byte{})
 				return
 			}

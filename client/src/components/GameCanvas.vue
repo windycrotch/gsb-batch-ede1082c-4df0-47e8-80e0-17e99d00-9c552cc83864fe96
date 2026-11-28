@@ -401,15 +401,20 @@ export default defineComponent({
       })
 
       ws.on("room_state", (ev) => {
+        // The server sends room_state when (re)connecting. Treat it as the
+        // authoritative snapshot: replace the local member set so stale players
+        // left over from a previous connection (e.g. after a page refresh) are
+        // dropped, while always keeping the local player visible.
         const pl = ev.payload as any
-        if (pl?.positions) {
-          for (const [pid, pos] of Object.entries(pl.positions)) {
-            players.value = { ...players.value, [pid]: pos }
-          }
-        }
-        if (pl?.nicknames) {
-          nicknames.value = { ...nicknames.value, ...pl.nicknames }
-        }
+        const snapshot: PlayerPositions = pl?.positions ? { ...pl.positions } : {}
+        const nickSnapshot: Record<string, string> = pl?.nicknames ? { ...pl.nicknames } : {}
+
+        const me = props.playerId!
+        if (!(me in snapshot)) snapshot[me] = players.value[me] || { x: localPos.x, y: localPos.y }
+        if (!(me in nickSnapshot)) nickSnapshot[me] = nicknames.value[me] || props.nickname!
+
+        players.value = snapshot
+        nicknames.value = nickSnapshot
       })
 
       ws.on("coin_collected", (ev) => {

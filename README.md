@@ -246,6 +246,12 @@ Response: `200 OK`
 
 Error cases: `400` (missing fields), `404` (room not found), `409` (already in room / room full).
 
+The membership check-and-add is atomic. Under concurrent joins for the same
+room, at most `max-players` (when non-zero) succeed, each player is inserted at
+most once, and losing callers receive `409 CONFLICT` (never `500`). A live
+WebSocket connection is registered into the same membership set, so `GET
+/get-room` and the WebSocket `room_state` always observe one consistent set.
+
 ---
 
 ## WebSocket
@@ -253,13 +259,31 @@ Error cases: `400` (missing fields), `404` (room not found), `409` (already in r
 ### Connect
 
 ```js
-const ws = new WebSocket("ws://localhost:8080/ws?roomId=7429");
+const ws = new WebSocket(
+  "ws://localhost:8080/ws?roomId=7429&playerId=<uuid>&nickname=alice",
+);
 
 ws.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log(data.type, data);
 };
 ```
+
+`roomId`, `playerId` and `nickname` are query parameters. Each `playerId` holds at
+most one live connection per room:
+
+- **Reconnect** — a new connection for the same `playerId` in the same room
+  replaces the old one. The old socket stops receiving room events; the new one
+  immediately receives a `room_state` snapshot describing every member's
+  position and nickname. Others see no duplicate `player_joined`.
+- **Disconnect** — the player's position and nickname are removed from the room
+  state and `player_left` is broadcast. When the last member leaves, the room's
+  real-time state is discarded.
+- **Slow / dead consumers** — if a client's send buffer fills, or a write times
+  out, or its socket is closed, the broadcast skips it without blocking others,
+  and the connection is cleaned up through the normal leave path (membership and
+  position removed). Channels are closed at most once, so this never crashes the
+  server.
 
 ### Events
 
@@ -272,7 +296,7 @@ The server pushes events to all WebSocket clients connected to a room:
 | `player_left` | Server → Client | A player disconnected |
 | `player_moved` | Server → Client | A player moved, payload `{x, y}` |
 | `coin_collected` | Server → Client | A coin was collected, payload `{coinId}` |
-| `room_state` | Server → Client | Current positions and nicknames of all players (sent on join) |
+| `room_state` | Server → Client | Snapshot of all players' `positions` and `nicknames` (sent on reconnect) |
 | `error` | Server → Client | An error occurred, payload `{message}` |
 
 **Client → Server messages:**
@@ -283,6 +307,8 @@ The server pushes events to all WebSocket clients connected to a room:
 | `{"type":"collect","coinId":"c01"}` | Collect a coin |
 
 **Events are published via Redis pub/sub**, so the system scales horizontally.
+If Redis is unavailable, the app starts in a degraded mode: real-time fan-out is
+disabled, but HTTP join and query remain correct.
 
 ---
 

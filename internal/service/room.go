@@ -24,6 +24,9 @@ func (svc *RoomService) CreateRoom(ctx context.Context, name string, maxPlayers 
 	if name == "" {
 		return nil, error_handling.BadRequestError("Room name is required")
 	}
+	if maxPlayers < 0 {
+		return nil, error_handling.BadRequestError("max-players must be zero or greater")
+	}
 
 	var room domain.Room
 	for i := 0; i < 20; i++ {
@@ -81,6 +84,10 @@ func (svc *RoomService) GetRoom(ctx context.Context, roomID string) (*domain.Roo
 	return &room, nil
 }
 
+// JoinRoom adds a player to a room. The uniqueness and capacity checks are
+// performed atomically by the store, so concurrent joins for the same room can
+// never exceed max-players nor insert the same player twice. Clients that lose
+// the race receive a 409 CONFLICT.
 func (svc *RoomService) JoinRoom(ctx context.Context, roomID, playerID string) *error_handling.AppError {
 	roomID = strings.TrimSpace(roomID)
 	playerID = strings.TrimSpace(playerID)
@@ -88,36 +95,64 @@ func (svc *RoomService) JoinRoom(ctx context.Context, roomID, playerID string) *
 		return error_handling.BadRequestError("RoomID and PlayerID are required")
 	}
 
-	room, err := svc.store.GetRoom(ctx, roomID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return error_handling.NotFoundError("Room not found: " + roomID)
-		}
-		return error_handling.InternalErrorWrap("Could not retrieve room", err)
-	}
-
-	for _, pid := range room.PlayerIDs {
-		if pid == playerID {
-			return error_handling.ConflictError("Player is already in the room")
-		}
-	}
-
-	if room.MaxPlayers > 0 && len(room.PlayerIDs) >= room.MaxPlayers {
+	switch err := svc.store.JoinRoom(ctx, roomID, playerID); {
+	case err == nil:
+	case errors.Is(err, store.ErrNotFound):
+		return error_handling.NotFoundError("Room not found: " + roomID)
+	case errors.Is(err, store.ErrAlreadyMember):
+		return error_handling.ConflictError("Player is already in the room")
+	case errors.Is(err, store.ErrRoomFull):
 		return error_handling.ConflictError("Room is full")
-	}
-
-	if err := svc.store.AddPlayerToRoom(ctx, roomID, playerID); err != nil {
+	default:
 		return error_handling.InternalErrorWrap("Could not join room", err)
 	}
 
+	// Presence events (player_joined) are emitted by the WebSocket hub when a
+	// live connection registers, so this HTTP path intentionally does not
+	// publish one. This keeps each player's join event delivered exactly once
+	// whether or not Redis fan-out is available.
+	return nil
+}
+
+// LeaveRoom removes a player's membership from a room, keeping the persisted
+// membership set in sync with the real-time WebSocket state. It is idempotent
+// and does not error when the room or membership no longer exists.
+func (svc *RoomService) LeaveRoom(ctx context.Context, roomID, playerID string) *error_handling.AppError {
+	roomID = strings.TrimSpace(roomID)
+	playerID = strings.TrimSpace(playerID)
+	if roomID == "" || playerID == "" {
+		return nil
+	}
+
+	if err := svc.store.RemovePlayerFromRoom(ctx, roomID, playerID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return error_handling.InternalErrorWrap("Could not leave room", err)
+	}
+
 	svc.publishEvent(ctx, domain.Event{
-		Type:      domain.EventPlayerJoined,
+		Type:      domain.EventPlayerLeft,
 		RoomID:    roomID,
 		PlayerID:  playerID,
 		Timestamp: time.Now(),
 	})
 
 	return nil
+}
+
+// EnsureMember makes the persisted membership reflect a live WebSocket
+// connection. It is idempotent and ignores errors that are expected when the
+// room does not exist or is already full, so it can be used for real-time-only
+// rooms without affecting the connection. It publishes no events.
+func (svc *RoomService) EnsureMember(ctx context.Context, roomID, playerID string) {
+	_ = svc.store.JoinRoom(ctx, roomID, playerID)
+}
+
+// RemoveMember removes membership when a live connection departs. It publishes
+// no events.
+func (svc *RoomService) RemoveMember(ctx context.Context, roomID, playerID string) {
+	_ = svc.store.RemovePlayerFromRoom(ctx, roomID, playerID)
 }
 
 func (svc *RoomService) publishEvent(ctx context.Context, event domain.Event) {
@@ -128,5 +163,7 @@ func (svc *RoomService) publishEvent(ctx context.Context, event domain.Event) {
 	if err != nil {
 		return
 	}
+	// Redis is best-effort for real-time fan-out; HTTP correctness must not
+	// depend on it. Errors (including an unavailable Redis) are ignored.
 	svc.redis.Publish(ctx, "room:"+event.RoomID, string(data))
 }

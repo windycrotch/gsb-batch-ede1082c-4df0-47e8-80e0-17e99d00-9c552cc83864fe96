@@ -29,14 +29,22 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	client := &Client{
 		Hub:      hub,
 		Conn:     conn,
-		Send:     make(chan []byte, 256),
+		Send:     make(chan []byte, sendBuffer),
 		RoomID:   roomID,
 		PlayerID: playerID,
 		Nickname: nickname,
 	}
 
-	hub.register <- client
-
+	// Start the pumps before registering so a client evicted immediately (e.g.
+	// a reconnect superseding it) always has a write pump draining its channel,
+	// and the register hand-off can never deadlock against a full buffer.
 	go client.WritePump()
 	go client.ReadPump()
+
+	select {
+	case hub.register <- client:
+	case <-hub.done:
+		conn.Close()
+		return
+	}
 }

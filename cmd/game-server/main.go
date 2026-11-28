@@ -40,6 +40,9 @@ func main() {
 	svcs := service.NewServices(s, rdb)
 
 	hub := ws.NewHub()
+	// Keep persisted room membership in sync with live WebSocket connections so
+	// /get-room and the WS room_state observe the same member set.
+	hub.SetMembership(svcs.Room)
 	go hub.Run(ctx, rdb)
 
 	handler := (&http2.Handler{

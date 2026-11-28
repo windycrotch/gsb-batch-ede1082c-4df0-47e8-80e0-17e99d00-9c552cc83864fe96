@@ -56,13 +56,40 @@ export default defineComponent({
       return data.data
     }
 
+    // On refresh, reuse the player identity for the same room so the server
+    // replaces the stale connection instead of creating a ghost member.
+    function reuseStoredPlayer(roomKey: string): string | null {
+      try {
+        const raw = localStorage.getItem(`gs.player.${roomKey}`)
+        if (!raw) return null
+        const stored = JSON.parse(raw) as { id: string; nickname: string }
+        if (stored?.id && stored?.nickname === nickname.value.trim()) return stored.id
+      } catch {
+        /* ignore corrupt storage */
+      }
+      return null
+    }
+
+    function rememberPlayer(roomKey: string, id: string) {
+      try {
+        localStorage.setItem(`gs.player.${roomKey}`, JSON.stringify({ id, nickname: nickname.value.trim() }))
+      } catch {
+        /* storage may be unavailable */
+      }
+    }
+
     async function play() {
       loading.value = true
       error.value = ""
 
       try {
-        const player = await apiPost("/create-player", { nickname: nickname.value.trim() })
         let rid = roomId.value.trim()
+
+        // Reuse a stored identity only when rejoining an existing room.
+        const existingID = rid ? reuseStoredPlayer(rid) : null
+        const player = existingID
+          ? { id: existingID, nickname: nickname.value.trim() }
+          : await apiPost("/create-player", { nickname: nickname.value.trim() })
 
         if (!rid) {
           const room = await apiPost("/create-room", { name: nickname.value + "'s room", "max-players": 10 })
@@ -70,7 +97,17 @@ export default defineComponent({
           createdCode.value = room.id
         }
 
-        await apiPost("/join-room", { roomId: rid, playerId: player.id })
+        try {
+          await apiPost("/join-room", { roomId: rid, playerId: player.id })
+        } catch (joinErr: any) {
+          // A reconnecting player is already a member; that is fine.
+          if (existingID && /already in the room/i.test(joinErr.message || "")) {
+            // proceed to connect
+          } else {
+            throw joinErr
+          }
+        }
+        rememberPlayer(rid, player.id)
 
         emit("start", {
           host: host.value,

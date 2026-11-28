@@ -68,7 +68,7 @@ func (s *PostgresStore) GetRoom(ctx context.Context, id string) (domain.Room, er
 	}
 
 	rows, err := s.db.Pool.Query(ctx,
-		`SELECT player_id FROM room_players WHERE room_id = $1 ORDER BY joined_at`, id,
+		`SELECT player_id FROM room_players WHERE room_id = $1 ORDER BY joined_at, player_id`, id,
 	)
 	if err != nil {
 		return room, fmt.Errorf("get room players: %w", err)
@@ -87,12 +87,83 @@ func (s *PostgresStore) GetRoom(ctx context.Context, id string) (domain.Room, er
 }
 
 func (s *PostgresStore) AddPlayerToRoom(ctx context.Context, roomID, playerID string) error {
+	// ON CONFLICT keeps membership unique even if this legacy path is used.
 	_, err := s.db.Pool.Exec(ctx,
-		`INSERT INTO room_players (room_id, player_id) VALUES ($1, $2)`,
+		`INSERT INTO room_players (room_id, player_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		roomID, playerID,
 	)
 	if err != nil {
 		return fmt.Errorf("add player to room: %w", err)
 	}
+	return nil
+}
+
+// JoinRoom performs the uniqueness and capacity checks inside a transaction that
+// holds a row lock on the room, so concurrent joins serialize and can never
+// exceed capacity or insert the same player twice.
+func (s *PostgresStore) JoinRoom(ctx context.Context, roomID, playerID string) error {
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin join tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op
+
+	var maxPlayers int
+	err = tx.QueryRow(ctx,
+		`SELECT max_players FROM rooms WHERE id = $1 FOR UPDATE`, roomID,
+	).Scan(&maxPlayers)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("lock room: %w", err)
+	}
+
+	var exists bool
+	err = tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM room_players WHERE room_id = $1 AND player_id = $2)`,
+		roomID, playerID,
+	).Scan(&exists)
+	if err != nil {
+		return fmt.Errorf("check membership: %w", err)
+	}
+	if exists {
+		return ErrAlreadyMember
+	}
+
+	if maxPlayers > 0 {
+		var count int
+		if err := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM room_players WHERE room_id = $1`, roomID,
+		).Scan(&count); err != nil {
+			return fmt.Errorf("count members: %w", err)
+		}
+		if count >= maxPlayers {
+			return ErrRoomFull
+		}
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO room_players (room_id, player_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		roomID, playerID,
+	); err != nil {
+		return fmt.Errorf("insert membership: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit join tx: %w", err)
+	}
+	return nil
+}
+
+func (s *PostgresStore) RemovePlayerFromRoom(ctx context.Context, roomID, playerID string) error {
+	tag, err := s.db.Pool.Exec(ctx,
+		`DELETE FROM room_players WHERE room_id = $1 AND player_id = $2`,
+		roomID, playerID,
+	)
+	if err != nil {
+		return fmt.Errorf("remove membership: %w", err)
+	}
+	_ = tag
 	return nil
 }

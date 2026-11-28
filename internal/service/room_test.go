@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"game-server/internal/error_handling"
@@ -196,5 +198,85 @@ func TestRoomService_UnlimitedCapacity(t *testing.T) {
 	got, _ := s.GetRoom(context.Background(), room.ID)
 	if len(got.PlayerIDs) != 50 {
 		t.Errorf("expected 50 players, got %d", len(got.PlayerIDs))
+	}
+}
+
+func TestRoomService_JoinRoom_ConcurrentCapacity(t *testing.T) {
+	svc, s := setupRoomService(t)
+	room, _ := svc.CreateRoom(context.Background(), "race", 3)
+
+	const attempts = 40
+	var ok int64
+	var conflicts int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			err := svc.JoinRoom(context.Background(), room.ID, fmt.Sprintf("p%d", i))
+			if err == nil {
+				atomic.AddInt64(&ok, 1)
+			} else if err.Code == error_handling.CodeConflict {
+				atomic.AddInt64(&conflicts, 1)
+			} else {
+				t.Errorf("unexpected error code %s", err.Code)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if ok != 3 {
+		t.Errorf("expected 3 successes, got %d", ok)
+	}
+	if conflicts != attempts-3 {
+		t.Errorf("expected %d conflicts, got %d", attempts-3, conflicts)
+	}
+	got, _ := s.GetRoom(context.Background(), room.ID)
+	if len(got.PlayerIDs) != 3 {
+		t.Errorf("expected 3 members, got %d", len(got.PlayerIDs))
+	}
+}
+
+func TestRoomService_LeaveRoom(t *testing.T) {
+	svc, s := setupRoomService(t)
+	room, _ := svc.CreateRoom(context.Background(), "leave", 5)
+	svc.JoinRoom(context.Background(), room.ID, "p1")
+	svc.JoinRoom(context.Background(), room.ID, "p2")
+
+	if appErr := svc.LeaveRoom(context.Background(), room.ID, "p1"); appErr != nil {
+		t.Fatalf("leave: %v", appErr)
+	}
+	got, _ := s.GetRoom(context.Background(), room.ID)
+	if len(got.PlayerIDs) != 1 || got.PlayerIDs[0] != "p2" {
+		t.Errorf("expected only p2, got %v", got.PlayerIDs)
+	}
+
+	// Idempotent + unknown room is not an error.
+	if appErr := svc.LeaveRoom(context.Background(), room.ID, "ghost"); appErr != nil {
+		t.Errorf("expected no error leaving absent player, got %v", appErr)
+	}
+	if appErr := svc.LeaveRoom(context.Background(), "missing", "p1"); appErr != nil {
+		t.Errorf("expected no error leaving missing room, got %v", appErr)
+	}
+}
+
+func TestRoomService_EnsureAndRemoveMember(t *testing.T) {
+	svc, s := setupRoomService(t)
+	room, _ := svc.CreateRoom(context.Background(), "ws", 2)
+
+	svc.EnsureMember(context.Background(), room.ID, "p1")
+	svc.EnsureMember(context.Background(), room.ID, "p1") // idempotent
+	got, _ := s.GetRoom(context.Background(), room.ID)
+	if len(got.PlayerIDs) != 1 {
+		t.Errorf("expected 1 member after idempotent ensure, got %d", len(got.PlayerIDs))
+	}
+
+	svc.RemoveMember(context.Background(), room.ID, "p1")
+	got, _ = s.GetRoom(context.Background(), room.ID)
+	if len(got.PlayerIDs) != 0 {
+		t.Errorf("expected no members after remove, got %v", got.PlayerIDs)
 	}
 }

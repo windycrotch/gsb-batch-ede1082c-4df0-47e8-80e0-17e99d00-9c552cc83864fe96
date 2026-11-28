@@ -21,6 +21,7 @@ func setupWSHandler(t *testing.T) (*Handler, *ws.Hub) {
 	s := store.NewMemoryStore()
 	svcs := service.NewServices(s, nil)
 	hub := ws.NewHub()
+	hub.SetMembership(svcs.Room)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go hub.Run(ctx, nil)
