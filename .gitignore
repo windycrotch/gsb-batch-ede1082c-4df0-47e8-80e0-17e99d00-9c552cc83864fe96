@@ -1,0 +1,7 @@
+/app.log
+/main.log
+/sample*/
+dist/
+/grump
+/grump.log
+*.prof
