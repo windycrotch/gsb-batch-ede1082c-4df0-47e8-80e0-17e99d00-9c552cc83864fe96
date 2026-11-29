@@ -186,6 +186,13 @@ func (p *Player) armHost(req HostRequest, clip *voiceClip) error {
 		metrics.Host.Inc("refused")
 		return ErrNoDeckB
 	}
+	if p.cued.Failure() != nil {
+		p.dropDeckLocked(p.cued, p.cuedInst)
+		p.cued, p.cuedInst = nil, 0
+		p.mu.Unlock()
+		metrics.Host.Inc("refused")
+		return ErrNoDeckB
+	}
 	if p.active == nil && p.loading != nil {
 		p.mu.Unlock()
 		metrics.Host.Inc("refused")

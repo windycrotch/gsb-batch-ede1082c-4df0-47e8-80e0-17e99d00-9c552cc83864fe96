@@ -161,6 +161,7 @@ func (p *Player) newDeck(t, playable source.Track, startMs int64) *Deck {
 		}
 	}
 	d.start(p.ctx, p.cfg.Open, startMs)
+	go p.watch(d)
 	return d
 }
 
@@ -221,7 +222,6 @@ func (p *Player) load(t source.Track, startMs int64, inst uint64) {
 	p.active = d
 	p.mu.Unlock()
 	p.emit(trackEvent(EventTrackStart, d, inst))
-	go p.watch(d)
 }
 
 func (p *Player) watch(d *Deck) {
@@ -231,8 +231,29 @@ func (p *Player) watch(d *Deck) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.active == d && len(d.queue) == 0 {
-		p.checkEndLocked()
+	if p.ctx.Err() != nil {
+		return
+	}
+	switch {
+	case p.active == d:
+		if len(d.queue) == 0 {
+			p.checkEndLocked()
+		}
+	case p.incoming == d:
+		p.abortFadeLocked()
+	case p.cued == d:
+		inst := p.cuedInst
+		p.cued, p.cuedInst = nil, 0
+		p.dropDeckLocked(d, inst)
+	case p.pending != nil && p.pending.deck == d:
+		w := p.pending
+		p.pending = nil
+		if w.host != nil {
+			metrics.Host.Inc("dropped")
+		}
+		p.dropDeckLocked(d, w.instance)
+	case p.next == d:
+		p.dropNextLocked()
 	}
 }
 
@@ -259,6 +280,31 @@ func (p *Player) dropMixLocked() {
 		p.emit(Event{Type: EventHostEnded, Track: p.activeTrackLocked(), Instance: p.activeInst, DurationMs: h.elapsed})
 	}
 	p.incoming, p.cued, p.pending, p.fade, p.host = nil, nil, nil, nil, nil
+}
+
+// abortFadeLocked cancels an in-progress fade because the incoming deck
+// failed. The outgoing track stays audible until its natural end; the failed
+// deck is reported once and dropped without ever being promoted.
+func (p *Player) abortFadeLocked() {
+	d, inst := p.incoming, p.incInst
+	if d == nil {
+		return
+	}
+	if h := p.host; h != nil {
+		metrics.Host.Inc("dropped")
+		if !h.voiceEnded {
+			p.emit(Event{Type: EventHostEnded, Track: p.activeTrackLocked(), Instance: p.activeInst, DurationMs: h.elapsed})
+		}
+	}
+	p.incoming, p.incInst = nil, 0
+	p.fade, p.host = nil, nil
+	p.incGain = 1
+	p.outDsp.Reset()
+	p.inDsp.Reset()
+	if f := d.takeFailure(); f != nil {
+		p.emit(Event{Type: EventTrackException, Track: &d.Track, Encoded: d.Track.Encode(), Instance: inst, Exception: f})
+	}
+	p.dropDeckLocked(d, inst)
 }
 
 func (p *Player) clearMixLocked() {
@@ -389,6 +435,12 @@ func (p *Player) StartCrossfade(req CrossfadeRequest) error {
 		p.mu.Unlock()
 		return ErrNoDeckB
 	}
+	if p.cued.Failure() != nil {
+		p.dropDeckLocked(p.cued, p.cuedInst)
+		p.cued, p.cuedInst = nil, 0
+		p.mu.Unlock()
+		return ErrNoDeckB
+	}
 	if p.active == nil {
 		p.mu.Unlock()
 		return ErrNothingToMix
@@ -478,6 +530,14 @@ func (p *Player) releasePendingLocked() {
 	if w == nil || p.active == nil {
 		return
 	}
+	if w.deck.Failure() != nil {
+		p.pending = nil
+		if w.host != nil {
+			metrics.Host.Inc("dropped")
+		}
+		p.dropDeckLocked(w.deck, w.instance)
+		return
+	}
 	if p.active.Ended() {
 		p.pending = nil
 		w.deck.Close()
@@ -534,6 +594,16 @@ func (p *Player) frameLocked(out *audio.Frame) (FrameInfo, bool) {
 	p.expireAdoptionLocked()
 	p.releasePendingLocked()
 	vol := p.gainLocked()
+	if p.fade != nil && p.incoming != nil {
+		switch {
+		case p.incoming.Failure() != nil:
+			// The new track died mid-fade: drop it and keep the old one audible.
+			p.abortFadeLocked()
+		case p.active != nil && p.active.Failure() != nil && len(p.active.queue) == 0:
+			// The old track died mid-fade: promote the new one so the chain keeps sounding.
+			p.checkEndLocked()
+		}
+	}
 	if p.host != nil && p.fade != nil && p.incoming != nil {
 		return p.hostFrameLocked(out, vol)
 	}
@@ -568,6 +638,9 @@ func (p *Player) frameLocked(out *audio.Frame) (FrameInfo, bool) {
 		}
 		return info, true
 	}
+	if p.active == nil {
+		return FrameInfo{}, false
+	}
 	pos, ok := p.active.Read(&p.bufA)
 	if !ok && p.gaplessLocked() {
 		pos, ok = p.active.Read(&p.bufA)
@@ -582,8 +655,13 @@ func (p *Player) frameLocked(out *audio.Frame) (FrameInfo, bool) {
 
 func (p *Player) checkEndLocked() {
 	d, inst := p.active, p.activeInst
-	if f := d.Failure(); f != nil && p.fade != nil && p.incoming != nil {
-		p.emit(Event{Type: EventTrackException, Track: &d.Track, Encoded: d.Track.Encode(), Instance: inst, Exception: f})
+	if d == nil {
+		return
+	}
+	if d.Failure() != nil && p.fade != nil && p.incoming != nil {
+		if f := d.takeFailure(); f != nil {
+			p.emit(Event{Type: EventTrackException, Track: &d.Track, Encoded: d.Track.Encode(), Instance: inst, Exception: f})
+		}
 		if p.host == nil {
 			p.promoteLocked()
 		}

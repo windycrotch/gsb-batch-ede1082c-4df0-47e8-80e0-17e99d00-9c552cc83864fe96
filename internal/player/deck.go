@@ -43,6 +43,7 @@ type Deck struct {
 	done     chan struct{}
 	err      atomic.Pointer[source.Failure]
 	ended    atomic.Bool
+	reported atomic.Bool
 	startMs  int64
 
 	resampler *audio.Resampler
@@ -99,6 +100,16 @@ func (d *Deck) Failure() *source.Failure {
 	return d.err.Load()
 }
 
+// takeFailure returns the deck's failure exactly once across all callers, so a
+// failing deck never produces duplicate exception events.
+func (d *Deck) takeFailure() *source.Failure {
+	f := d.err.Load()
+	if f == nil || !d.reported.CompareAndSwap(false, true) {
+		return nil
+	}
+	return f
+}
+
 type idleReader struct {
 	r     io.Reader
 	timer *time.Timer
@@ -138,7 +149,9 @@ func (d *Deck) produce(parent context.Context, open Opener, startMs int64) {
 	}()
 	pcm, err := codec.Decode(stream.Format, idleReader{r: stream.Body, timer: timer})
 	if err != nil {
-		d.fail(source.Fail(source.SeverityFault, d.Playable.Source, "decode failed", err))
+		if ctx.Err() == nil {
+			d.fail(source.Fail(source.SeverityFault, d.Playable.Source, "decode failed", err))
+		}
 		return
 	}
 	rate := pcm.SampleRate()
