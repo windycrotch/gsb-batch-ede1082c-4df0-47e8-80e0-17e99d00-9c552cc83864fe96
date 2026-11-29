@@ -90,35 +90,48 @@ func (c *IconCursor) ReadGradAttr(attr xml.Attr) (err error) {
 // for fill. Note that this parses both the contents of a style attribute plus
 // direct fill and opacity attributes.
 func (c *IconCursor) PushState(name string, attrs []xml.Attr) error {
-	var pairs []string
+	var presPairs, stylePairs []string
 	className := ""
 	for _, attr := range attrs {
 		switch strings.ToLower(attr.Name.Local) {
 		case "style":
-			pairs = append(pairs, strings.Split(attr.Value, ";")...)
+			stylePairs = append(stylePairs, strings.Split(attr.Value, ";")...)
 		case "class":
 			className = attr.Value
 		default:
-			pairs = append(pairs, attr.Name.Local+":"+attr.Value)
+			presPairs = append(presPairs, attr.Name.Local+":"+attr.Value)
 		}
 	}
 	// Make a copy of the top state
 	state := c.states[len(c.states)-1]
 	state.text = "" // Text does not pass though to the new item
 	state.name = name
-	for _, pair := range pairs {
-		kv := strings.Split(pair, ":")
-		if len(kv) >= 2 {
-			k := strings.ToLower(kv[0])
-			k = strings.TrimSpace(k)
-			v := strings.TrimSpace(kv[1])
-			err := c.readStyleAttr(&(state.style), k, v)
-			if err != nil {
-				return err
+	apply := func(pairs []string) error {
+		for _, pair := range pairs {
+			kv := strings.Split(pair, ":")
+			if len(kv) >= 2 {
+				k := strings.ToLower(kv[0])
+				k = strings.TrimSpace(k)
+				v := strings.TrimSpace(kv[1])
+				err := c.readStyleAttr(&(state.style), k, v)
+				if err != nil {
+					return err
+				}
 			}
 		}
+		return nil
+	}
+	// Apply the sources in SVG/CSS cascade order so that conflicts resolve
+	// to the correct final value: presentation attributes have specificity
+	// zero, stylesheet class rules override them, and the inline style
+	// attribute has the highest priority.
+	if err := apply(presPairs); err != nil {
+		return err
 	}
 	c.adaptClasses(&(state.style), className)
+	if err := apply(stylePairs); err != nil {
+		return err
+	}
 	c.states = append(c.states, state) // Push style onto stack
 	return nil
 }
@@ -382,6 +395,9 @@ func (c *IconCursor) readStartElement(se xml.StartElement) (err error) {
 			return errors.New(e)
 		}
 		err = nil
+		// Discard any partial path the failed element produced so it
+		// cannot leak into the next successfully parsed element.
+		c.Path = c.Path[:0]
 	}
 
 	if len(c.Path) > 0 {

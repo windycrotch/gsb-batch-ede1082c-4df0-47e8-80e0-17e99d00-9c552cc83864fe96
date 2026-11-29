@@ -8,7 +8,7 @@ package oksvg
 import (
 	"encoding/xml"
 	"errors"
-	"log"
+	"fmt"
 	"strings"
 
 	"github.com/srwiley/rasterx"
@@ -390,16 +390,29 @@ var (
 			df, ok := drawFuncs[def.Tag]
 			if !ok {
 				errStr := "Cannot process svg element " + def.Tag
-				switch c.ErrorMode {
-				case StrictErrorMode:
+				if c.returnError(errStr) {
 					return errors.New(errStr)
-				case WarnErrorMode:
-					log.Println(errStr)
 				}
-				return nil
+				// Non-strict modes: skip this element but keep expanding
+				// the rest of the definition, and pop the state pushed
+				// above so the style stack stays balanced.
+				c.states = c.states[:len(c.states)-1]
+				continue
 			}
 			if err := df(c, def.Attrs); err != nil {
-				return err
+				e := fmt.Sprintf("error during processing svg element %s: %s", def.Tag, err.Error())
+				if c.returnError(e) {
+					return errors.New(e)
+				}
+				// Non-strict modes: drop any partial path the failed
+				// element produced so it cannot leak into the next
+				// expansion, keep the style stack balanced, and continue
+				// with the remaining elements of the definition.
+				c.Path = c.Path[:0]
+				if def.Tag != "g" {
+					c.states = c.states[:len(c.states)-1]
+				}
+				continue
 			}
 			//Did c.Path get added to during the drawFunction call iteration?
 			if len(c.Path) > 0 {
