@@ -90,6 +90,17 @@ func (e *FragmentEvent) Dump() []byte {
 
 type FragmentEventError struct {
 	FragmentEvent
+
+	// retryExhausted is set when all the PutMedia retries for this fragment
+	// have failed.
+	retryExhausted bool
+}
+
+// Is makes errors.Is(err, ErrPutMediaRetryExhausted) match when the retries
+// are exhausted. The wrapped fragment event is not an error chain, so the
+// identity check is explicit here.
+func (e FragmentEventError) Is(target error) bool {
+	return e.retryExhausted && target == ErrPutMediaRetryExhausted
 }
 
 func (e FragmentEventError) Error() string {

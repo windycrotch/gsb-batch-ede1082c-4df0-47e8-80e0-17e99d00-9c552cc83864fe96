@@ -42,19 +42,84 @@ import (
 const TimecodeScale = 1000000
 
 var (
-	immediateTimeout chan time.Time
-
-	regexAmzCredHeader = regexp.MustCompile(`X-Amz-(Credential|Security-Token|Signature)=[^&]*`)
+	// regexAmzCredHeader matches the signature related parameters of a
+	// presigned URL. These must never be exposed in errors or logs.
+	regexAmzCredHeader = regexp.MustCompile(`X-Amz-(Credential|Security-Token|Signature|SignedHeaders)=[^&"\s]*`)
 )
 
 var (
 	ErrInvalidTimecode = errors.New("invalid timecode")
 	ErrWriteTimeout    = errors.New("write timeout")
+
+	// ErrPutMediaRetryExhausted is reported to OnError when all the PutMedia
+	// retries for a fragment have failed.
+	// Use errors.Is(err, ErrPutMediaRetryExhausted) to identify it.
+	ErrPutMediaRetryExhausted = errors.New("putMedia retry exhausted")
 )
 
-func init() {
-	immediateTimeout = make(chan time.Time)
-	close(immediateTimeout)
+// sanitizeErrorText removes the presigned URL credentials from an error text.
+func sanitizeErrorText(s string) string {
+	return regexAmzCredHeader.ReplaceAllString(s, "X-Amz-$1=***")
+}
+
+// sanitizedError wraps an error to keep the signature parameters out of its
+// text. The wrapped error is still reachable with errors.Is/As.
+type sanitizedError struct {
+	err error
+}
+
+func (e *sanitizedError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return sanitizeErrorText(e.err.Error())
+}
+
+func (e *sanitizedError) Unwrap() error {
+	return e.err
+}
+
+// retryExhaustedError marks an error as a PutMedia retry exhaustion while
+// keeping the original error reachable with errors.Is/As.
+type retryExhaustedError struct {
+	err error
+}
+
+func (e *retryExhaustedError) Error() string {
+	if e.err == nil {
+		return ErrPutMediaRetryExhausted.Error()
+	}
+	return sanitizeErrorText(e.err.Error())
+}
+
+func (e *retryExhaustedError) Unwrap() error {
+	return e.err
+}
+
+func (e *retryExhaustedError) Is(target error) bool {
+	return target == ErrPutMediaRetryExhausted
+}
+
+// sanitizeError returns an error whose text does not contain the presigned URL
+// credentials. The original error is kept reachable for errors.Is/As.
+func sanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch err.(type) {
+	case *FragmentEventError, *sanitizedError, *retryExhaustedError:
+		// The fragment event error contains only event fields, and the others
+		// are already sanitized.
+		return err
+	}
+	if me, ok := err.(multiError); ok {
+		sanitized := make(multiError, len(me))
+		for i, e := range me {
+			sanitized[i] = sanitizeError(e)
+		}
+		return sanitized
+	}
+	return &sanitizedError{err: err}
 }
 
 type Provider struct {
@@ -96,12 +161,19 @@ func (c *Client) Provider(ctx context.Context, streamID StreamID, tracks []Track
 
 type BlockWriter interface {
 	// Write a block to Kinesis Video Stream.
+	// After Close or Shutdown the block is not submitted to the server and
+	// Write returns nil. Write is safe to be called concurrently with Close and
+	// Shutdown.
 	Write(*BlockWithBaseTimecode) error
 	// ReadResponse reads a response from Kinesis Video Stream.
+	// The returned events are ordered by the actual persistence order.
+	// io.EOF is returned after Shutdown or Close completed.
 	ReadResponse() (*FragmentEvent, error)
 	// Close immediately shuts down the client.
 	Close() error
 	// Shutdown gracefully shuts down the client without interrupting on-going PutMedia request.
+	// After Shutdown returns, no new fragment is persisted and ReadResponse
+	// returns io.EOF after the pending events.
 	// If Shotdown returned an error, some of the internal resources might not released yet and
 	// caller should call Shutdown or Close again.
 	Shutdown(ctx context.Context) error
@@ -152,12 +224,101 @@ type PutMediaOptions struct {
 
 type PutMediaOption func(*PutMediaOptions)
 
+// connectionQueue is an unbounded FIFO of prepared connections.
+// It never blocks the producer, so Write cannot deadlock while the encoder is
+// busy with a previous connection.
+type connectionQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []*connection
+	closed bool
+}
+
+func newConnectionQueue() *connectionQueue {
+	q := &connectionQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *connectionQueue) push(c *connection) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return
+	}
+	q.items = append(q.items, c)
+	q.cond.Signal()
+}
+
+// close stops accepting new connections. Already queued connections are still
+// returned by pop so that they can be discarded cleanly.
+func (q *connectionQueue) close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.cond.Broadcast()
+}
+
+// pop returns the next connection, or false when the queue is closed and empty.
+func (q *connectionQueue) pop() (*connection, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.items) == 0 && !q.closed {
+		q.cond.Wait()
+	}
+	if len(q.items) == 0 {
+		return nil, false
+	}
+	c := q.items[0]
+	q.items[0] = nil
+	q.items = q.items[1:]
+	return c, true
+}
+
+// connState is the lifecycle state of a connection.
+type connState int
+
+const (
+	connStatePrepared connState = iota
+	connStateActive
+	connStateClosed
+)
+
+// connection is a single PutMedia request.
+//
+// A connection that is discarded before being activated must not produce any
+// request, otherwise an empty fragment would be sent to the server.
 type connection struct {
 	*BlockChWithBaseTimecode
 	baseTimecode uint64
 	onceClose    sync.Once
 	onceInit     sync.Once
 	nBlock       uint64
+
+	mu    sync.Mutex
+	state connState
+
+	// sendMu serializes a block submission with the Block channel close so a
+	// concurrent Write never sends to a closed channel.
+	sendMu sync.RWMutex
+
+	// persisted is set when a PERSISTED event was received for this
+	// connection. Once persisted, the connection must not be retried,
+	// otherwise the same fragment would be stored twice.
+	persisted atomic.Bool
+	// timedOut is set when the connection was discarded by the connection
+	// timeout. Write reports ErrWriteTimeout for the interrupted block.
+	timedOut atomic.Bool
+	// active is set when the connection was switched to. A connection that
+	// was never active must not be sent to the server.
+	active atomic.Bool
+
+	// activated is closed when the connection is activated or closed.
+	activated    chan struct{}
+	activateOnce sync.Once
+	// closedCh is closed when the connection is closed. It releases a blocked
+	// block submission.
+	closedCh chan struct{}
 }
 
 func newConnection(opts *PutMediaOptions) *connection {
@@ -167,8 +328,11 @@ func newConnection(opts *PutMediaOptions) *connection {
 			Block:    make(chan ebml.Block, opts.lenBlockBuffer),
 			Tag:      make(chan *Tag, 1),
 		},
+		activated: make(chan struct{}),
+		closedCh:  make(chan struct{}),
 	}
 }
+
 func (c *connection) initialize(baseTimecode uint64, opts *PutMediaOptions) {
 	c.onceInit.Do(func() {
 		c.baseTimecode = baseTimecode
@@ -182,12 +346,67 @@ func (c *connection) initialize(baseTimecode uint64, opts *PutMediaOptions) {
 	})
 }
 
-func (c *connection) close() {
-	// Ensure Timecode and Tag channels are closed
-	c.initialize(0, &PutMediaOptions{})
+// activate starts the connection. It must be called under the PutMedia state
+// machine mutex.
+func (c *connection) activate() {
+	c.mu.Lock()
+	c.state = connStateActive
+	c.mu.Unlock()
+	c.active.Store(true)
+	c.activateOnce.Do(func() {
+		close(c.activated)
+	})
+}
 
+func (c *connection) isActive() bool {
+	return c.active.Load()
+}
+
+func (c *connection) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state == connStateClosed
+}
+
+// submit sends a block to the encoder. It never panics even if the connection
+// is closed concurrently: the Block channel is only closed while sendMu is
+// held exclusively, and a blocked submission is released by closedCh.
+func (c *connection) submit(block ebml.Block) bool {
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+
+	select {
+	case <-c.closedCh:
+		return false
+	default:
+	}
+	select {
+	case c.Block <- block:
+		return true
+	case <-c.closedCh:
+		return false
+	}
+}
+
+func (c *connection) close() {
 	c.onceClose.Do(func() {
+		c.mu.Lock()
+		c.state = connStateClosed
+		c.mu.Unlock()
+
+		// Release a submission blocked on the block buffer before closing it.
+		close(c.closedCh)
+		// Unblock a consumer waiting for activation.
+		c.activateOnce.Do(func() {
+			close(c.activated)
+		})
+
+		// Ensure Timecode and Tag channels are closed.
+		c.initialize(0, &PutMediaOptions{})
+
+		c.sendMu.Lock()
 		close(c.Block)
+		c.sendMu.Unlock()
 	})
 }
 
@@ -210,7 +429,7 @@ func (p *Provider) PutMedia(opts ...PutMediaOption) (BlockWriter, error) {
 		fragmentTimecodeType:   FragmentTimecodeTypeRelative,
 		producerStartTimestamp: "0",
 		connectionTimeout:      15 * time.Second,
-		onError:                func(err error) { options.logger.Error(err) },
+		onError:                func(err error) { options.logger.Error(sanitizeError(err)) },
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -222,11 +441,17 @@ func (p *Provider) PutMedia(opts ...PutMediaOption) (BlockWriter, error) {
 		o(options)
 	}
 
+	// muConn guards the connection state machine: conn, nextConn, lastAbsTime
+	// and shuttingDown. All the transitions and closes are performed under this
+	// mutex so Shutdown cannot race with a block submission.
 	var muConn sync.Mutex
 	var conn, nextConn *connection
 	var lastAbsTime uint64
-	chConnection := make(chan *connection)
-	cleanConnections := func() {
+	var shuttingDown bool
+
+	connQueue := newConnectionQueue()
+
+	cleanConnectionsLocked := func() {
 		if conn != nil {
 			conn.close()
 			conn = nil
@@ -235,85 +460,125 @@ func (p *Provider) PutMedia(opts ...PutMediaOption) (BlockWriter, error) {
 			nextConn.close()
 			nextConn = nil
 		}
+		// The discarded connection is dropped together with its timecode
+		// base. The next Write establishes a new base instead of reusing the
+		// stale one.
 		lastAbsTime = 0
 	}
+
 	var timeout *time.Timer
-	resetTimeout := func() {
+	var timeoutGen uint64
+	stopTimeoutLocked := func() {
+		timeoutGen++
+		if timeout != nil {
+			timeout.Stop()
+			timeout = nil
+		}
+	}
+	startTimeoutLocked := func() {
+		stopTimeoutLocked()
+		gen := timeoutGen
 		timeout = time.AfterFunc(options.connectionTimeout, func() {
 			muConn.Lock()
 			defer muConn.Unlock()
-
+			if shuttingDown || gen != timeoutGen {
+				return
+			}
 			options.logger.Debugf(`Receiving block timed out, clean connections: { StreamID: "%s" }`, p.streamID)
-			cleanConnections()
+			if conn != nil {
+				conn.timedOut.Store(true)
+			}
+			cleanConnectionsLocked()
 		})
 	}
-	resetTimeout()
 
 	chResp := make(chan *FragmentEvent, options.lenResponseBuffer)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	allDone := make(chan struct{})
 	go func() {
-		p.putSegments(ctx, chConnection, chResp, options)
+		p.putSegments(ctx, connQueue, chResp, options)
 		close(allDone)
 	}()
-
-	closed := make(chan struct{})
-	var closedOnce sync.Once
+	startTimeoutLocked()
 
 	shutdown := func(ctx context.Context) error {
-		closedOnce.Do(func() {
-			close(closed)
-		})
-
 		muConn.Lock()
-		timeout.Stop()
-		cleanConnections()
-		if chConnection != nil {
-			close(chConnection)
-			chConnection = nil
-		}
+		shuttingDown = true
+		stopTimeoutLocked()
+		cleanConnectionsLocked()
 		muConn.Unlock()
+		connQueue.close()
 
 		select {
 		case <-allDone:
 			cancel()
+			// The context error takes precedence: it tells the caller that
+			// some resources may still be in use.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		return nil
 	}
-	prepareNextConn := func() {
+
+	// prepareNextConnLocked creates a new connection and queues it to the
+	// encoder. It must be called with muConn held. It never blocks.
+	prepareNextConnLocked := func() bool {
+		if shuttingDown {
+			return false
+		}
 		if options.onNewConn != nil {
 			options.onNewConn()
 		}
-		nextConn = newConnection(options)
-		select {
-		case chConnection <- nextConn:
-		case <-closed:
-		}
+		c := newConnection(options)
+		connQueue.push(c)
+		nextConn = c
+		return true
 	}
-	switchToNextConn := func(startTime uint64) {
+
+	// switchToNextConnLocked activates the prepared connection with the given
+	// base timecode. It must be called with muConn held.
+	switchToNextConnLocked := func(startTime uint64) bool {
+		if nextConn == nil || nextConn.isClosed() {
+			nextConn = nil
+			if !prepareNextConnLocked() {
+				return false
+			}
+		}
 		if options.onSwitchConn != nil {
 			options.onSwitchConn(startTime)
 		}
 		if conn != nil {
 			conn.close()
 		}
-		timeout.Stop()
 		conn = nextConn
-		conn.initialize(startTime, options)
-		resetTimeout()
 		nextConn = nil
+		conn.initialize(startTime, options)
+		conn.activate()
+		startTimeoutLocked()
+		return true
 	}
 
 	writer := &blockWriter{
 		fnWrite: func(bt *BlockWithBaseTimecode) error {
-			var forceSwitchConn bool
 			absTime := uint64(bt.AbsTimecode())
+
+			muConn.Lock()
+			if shuttingDown {
+				// The writer is already closed or closing. New fragments must
+				// not be submitted to the server.
+				muConn.Unlock()
+				return nil
+			}
+
+			var forceSwitchConn bool
 			if lastAbsTime != 0 {
 				diff := int64(absTime - lastAbsTime)
 				if diff < 0 {
+					muConn.Unlock()
 					return fmt.Errorf(`stream_id=%s, timecode=%d, last=%d, diff=%d: %w`,
 						p.streamID, bt.AbsTimecode(), lastAbsTime, diff,
 						ErrInvalidTimecode,
@@ -323,41 +588,74 @@ func (p *Provider) PutMedia(opts ...PutMediaOption) (BlockWriter, error) {
 					options.logger.Debugf(`Forcing next connection: { StreamID: "%s", AbsTime: %d, LastAbsTime: %d, Diff: %d }`,
 						p.streamID, bt.AbsTimecode(), lastAbsTime, diff,
 					)
-					if nextConn == nil {
-						prepareNextConn()
-					}
 					forceSwitchConn = true
 				}
 			}
 
-			muConn.Lock()
-			defer muConn.Unlock()
-
 			if forceSwitchConn {
-				switchToNextConn(absTime)
+				if !switchToNextConnLocked(absTime) {
+					muConn.Unlock()
+					return nil
+				}
 			}
 
-			if conn == nil || (nextConn == nil && int16(absTime-conn.baseTimecode) > 8000) {
+			if conn == nil {
+				// The previous connection was discarded (e.g. by the
+				// connection timeout). Establish a new base timecode from this
+				// block instead of reusing the stale one.
 				options.logger.Debugf(`Prepare next connection: { StreamID: "%s" }`, p.streamID)
-				prepareNextConn()
-			}
-			if conn == nil || int16(absTime-conn.baseTimecode) > 9000 {
+				if !prepareNextConnLocked() {
+					muConn.Unlock()
+					return nil
+				}
 				options.logger.Debugf(`Switch to next connection: { StreamID: "%s", AbsTime: %d }`, p.streamID, absTime)
-				switchToNextConn(absTime)
+				if !switchToNextConnLocked(absTime) {
+					muConn.Unlock()
+					return nil
+				}
+			} else {
+				if nextConn == nil && int16(absTime-conn.baseTimecode) > 8000 {
+					options.logger.Debugf(`Prepare next connection: { StreamID: "%s" }`, p.streamID)
+					if !prepareNextConnLocked() {
+						muConn.Unlock()
+						return nil
+					}
+				}
+				if int16(absTime-conn.baseTimecode) > 9000 {
+					options.logger.Debugf(`Switch to next connection: { StreamID: "%s", AbsTime: %d }`, p.streamID, absTime)
+					if !switchToNextConnLocked(absTime) {
+						muConn.Unlock()
+						return nil
+					}
+				}
 			}
+
 			bt.Block.Timecode = int16(absTime - conn.baseTimecode)
-			select {
-			case conn.Block <- bt.Block:
-				conn.countBlock()
-				lastAbsTime = absTime
-			case <-timeout.C:
-				cleanConnections()
-				return fmt.Errorf(`stream_id=%s, timecode=%d: %w`,
-					p.streamID, bt.AbsTimecode(),
-					ErrWriteTimeout,
-				)
-			case <-closed:
+			curConn := conn
+			curGen := timeoutGen
+			muConn.Unlock()
+
+			// Submit the block without holding muConn. submit is safe against
+			// a concurrent close of the connection.
+			if !curConn.submit(bt.Block) {
+				if curConn.timedOut.Load() {
+					return fmt.Errorf(`stream_id=%s, timecode=%d: %w`,
+						p.streamID, bt.AbsTimecode(),
+						ErrWriteTimeout,
+					)
+				}
+				// Closed by Shutdown. The block is not submitted.
+				return nil
 			}
+			curConn.countBlock()
+
+			muConn.Lock()
+			// Do not update the base if the connection was discarded by the
+			// timeout while submitting.
+			if conn == curConn && timeoutGen == curGen {
+				lastAbsTime = absTime
+			}
+			muConn.Unlock()
 			return nil
 		},
 		fnReadResponse: func() (*FragmentEvent, error) {
@@ -379,31 +677,51 @@ func (p *Provider) PutMedia(opts ...PutMediaOption) (BlockWriter, error) {
 	return writer, nil
 }
 
-// putSegments encodes fragments and puts to the server.
-// chResp will be closed by putSegments.
-func (p *Provider) putSegments(ctx context.Context, ch chan *connection, chResp chan *FragmentEvent, opts *PutMediaOptions) {
-	var wg sync.WaitGroup
-	defer func() {
-		wg.Wait()
-		close(chResp)
-	}()
+// putSegments encodes fragments and puts them to the server.
+//
+// Connections are processed one by one in the order they were prepared, so a
+// retried connection and the next connection never overlap. This keeps the
+// ReadResponse event order identical to the persistence order.
+//
+// A prepared connection that was discarded before being activated is skipped:
+// sending it would produce an empty fragment and an extra connection event.
+// chResp is closed when putSegments returns.
+func (p *Provider) putSegments(ctx context.Context, connQueue *connectionQueue, chResp chan *FragmentEvent, opts *PutMediaOptions) {
+	defer close(chResp)
 
-	for conn := range ch {
-		conn := conn
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := p.putMedia(ctx, conn, chResp, opts)
-			if err != nil {
-				opts.onError(err)
-				return
+	for {
+		c, ok := connQueue.pop()
+		if !ok {
+			return
+		}
+		// Wait until the connection is activated or closed.
+		select {
+		case <-c.activated:
+		case <-ctx.Done():
+			return
+		}
+		if !c.isActive() {
+			// Prepared but never used. It must not be sent to the server.
+			continue
+		}
+		if c.isClosed() && c.numBlock() == 0 {
+			// Activated but closed (e.g. by Shutdown) before any block was
+			// submitted. Sending it would produce an empty fragment.
+			continue
+		}
+		if err := p.putMedia(ctx, c, chResp, opts); err != nil {
+			if ctx.Err() != nil {
+				// The writer was closed. The error is a consequence of the
+				// cancellation and is not a persistence failure.
+				continue
 			}
-		}()
+			opts.onError(sanitizeError(err))
+		}
 	}
 }
 
 // putMedia encodes a fragment as mkv and puts to the server.
-// chResp must be closed by the caller after putMedia returned.
+// Received FragmentEvents are forwarded to chResp.
 func (p *Provider) putMedia(ctx context.Context, conn *connection, chResp chan *FragmentEvent, opts *PutMediaOptions) error {
 	segmentUuid := opts.segmentUID
 	if segmentUuid == nil {
@@ -486,7 +804,6 @@ func (p *Provider) putMedia(ctx context.Context, conn *connection, chResp chan *
 	}()
 
 	var wgResp sync.WaitGroup
-	defer wgResp.Wait()
 
 	handleResp := func() chan *FragmentEvent {
 		chRespRaw := make(chan *FragmentEvent)
@@ -498,6 +815,9 @@ func (p *Provider) putMedia(ctx context.Context, conn *connection, chResp chan *
 					// Ignore INVALID_MKV_DATA due to zero Block segment.
 					continue
 				}
+				if fe.EventType == FRAGMENT_EVENT_PERSISTED {
+					conn.persisted.Store(true)
+				}
 				chResp <- fe
 			}
 		}()
@@ -508,6 +828,10 @@ func (p *Provider) putMedia(ctx context.Context, conn *connection, chResp chan *
 	_ = r.Close()
 
 	<-chMarshalDone
+	// Wait for the events to be delivered before the next connection starts,
+	// so ReadResponse order is always the persistence order.
+	wgResp.Wait()
+
 	if errMarshal != nil {
 		// Marshal error is not recoverable.
 		return errMarshal
@@ -518,37 +842,69 @@ func (p *Provider) putMedia(ctx context.Context, conn *connection, chResp chan *
 	}
 
 	err := newMultiError(errPutMedia, errFlush, writeErr())
-	if err != nil && opts.retryCount > 0 {
-		opts.logger.Debug("Retrying PutMedia")
-		interval := opts.retryIntervalBase
-	L_RETRY:
-		for i := 0; i < opts.retryCount; i++ {
-			select {
-			case <-time.After(interval):
-			case <-ctx.Done():
-				break L_RETRY
-			}
-
-			opts.logger.Infof(
-				`Retrying PutMedia: { StreamID: "%s", RetryCount: %d, Err: %s }`,
-				p.streamID, i,
-				string(regexAmzCredHeader.ReplaceAll([]byte(strconv.Quote(err.Error())), []byte("X-Amz-$1=***"))),
-			)
-			if err = p.putMediaRaw(ctx, bytes.NewReader(backup.Bytes()), handleResp(), opts); err == nil {
-				break
-			}
-			if fe, ok := err.(*FragmentEventError); ok && opts.fragmentHeadDumpLen > 0 {
-				bb := backup.Bytes()
-				if len(bb) > opts.fragmentHeadDumpLen {
-					fe.fragmentHead = bb[:opts.fragmentHeadDumpLen]
-				} else {
-					fe.fragmentHead = bb
-				}
-			}
-			interval *= 2
-		}
+	if err != nil && conn.persisted.Load() {
+		// The fragment was already persisted by one of the attempts.
+		// Retrying would store the same fragment twice, and the fragment must
+		// stay bound to this connection's base timecode.
+		return nil
 	}
-	return err
+	if err == nil {
+		return nil
+	}
+
+	if opts.retryCount == 0 {
+		return sanitizeError(err)
+	}
+
+	opts.logger.Debug("Retrying PutMedia")
+	interval := opts.retryIntervalBase
+L_RETRY:
+	for i := 0; i < opts.retryCount; i++ {
+		select {
+		case <-time.After(interval):
+		case <-ctx.Done():
+			break L_RETRY
+		}
+
+		opts.logger.Infof(
+			`Retrying PutMedia: { StreamID: "%s", RetryCount: %d, Err: %s }`,
+			p.streamID, i,
+			strconv.Quote(sanitizeErrorText(err.Error())),
+		)
+		// The retried body is the backup taken when this connection was
+		// marshalled. It contains only this connection's blocks and its
+		// original base timecode, so a retried fragment can never be mixed
+		// into another connection.
+		err = p.putMediaRaw(ctx, bytes.NewReader(backup.Bytes()), handleResp(), opts)
+		wgResp.Wait()
+		if err == nil || conn.persisted.Load() {
+			return nil
+		}
+		if fe, ok := err.(*FragmentEventError); ok && opts.fragmentHeadDumpLen > 0 {
+			bb := backup.Bytes()
+			if len(bb) > opts.fragmentHeadDumpLen {
+				fe.fragmentHead = bb[:opts.fragmentHeadDumpLen]
+			} else {
+				fe.fragmentHead = bb
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		interval *= 2
+	}
+	return markRetryExhausted(err)
+}
+
+// markRetryExhausted marks the error as a PutMedia retry exhaustion.
+// FragmentEventError is returned as-is (with the mark) so callers can keep
+// type-asserting it.
+func markRetryExhausted(err error) error {
+	if fe, ok := err.(*FragmentEventError); ok {
+		fe.retryExhausted = true
+		return fe
+	}
+	return &retryExhaustedError{err: err}
 }
 
 // putMediaRaw puts a fragment to the server.

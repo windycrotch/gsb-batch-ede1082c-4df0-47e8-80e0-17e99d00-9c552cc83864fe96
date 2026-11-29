@@ -36,6 +36,9 @@ type KinesisVideoServer struct {
 	blockTime time.Duration
 	mu        sync.Mutex
 
+	// persisted holds the fragments in the order they were persisted.
+	persisted []FragmentTest
+
 	producerTimestampOrigin float64
 	serverTimestampOrigin   float64
 
@@ -90,7 +93,28 @@ func (s *KinesisVideoServer) GetFragment(timecode uint64) (FragmentTest, bool) {
 }
 
 func (s *KinesisVideoServer) RegisterFragment(fragment FragmentTest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.fragments[FragmentNumberFromTimecode(fragment.Cluster.Timecode)] = fragment
+}
+
+// PersistedFragments returns the fragments in the order they were persisted.
+func (s *KinesisVideoServer) PersistedFragments() []FragmentTest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]FragmentTest(nil), s.persisted...)
+}
+
+// PersistedCountPerTimecode returns how many times each cluster timecode was
+// persisted. A correct writer persists every fragment exactly once.
+func (s *KinesisVideoServer) PersistedCountPerTimecode() map[uint64]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	counts := make(map[uint64]int, len(s.persisted))
+	for _, f := range s.persisted {
+		counts[f.Cluster.Timecode]++
+	}
+	return counts
 }
 
 func (s *KinesisVideoServer) getDataEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -135,11 +159,12 @@ func (s *KinesisVideoServer) putMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.fragments[FragmentNumberFromTimecode(data.Segment.Cluster.Timecode)] = fragment
+	s.persisted = append(s.persisted, fragment)
 	s.mu.Unlock()
 
 	fmt.Fprintf(w,
 		`{"EventType":"PERSISTED", "FragmentTimecode":%d, "FragmentNumber":"%s"}`,
-		baseTimecode+data.Segment.Cluster.Timecode, FragmentNumberFromTimecode(data.Segment.Cluster.Timecode),
+		data.Segment.Cluster.Timecode, FragmentNumberFromTimecode(data.Segment.Cluster.Timecode),
 	)
 }
 
